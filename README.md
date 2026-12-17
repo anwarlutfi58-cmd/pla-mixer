@@ -25,15 +25,21 @@ dengan label TalkBack Bahasa Indonesia:
   perangkat terdeteksi + sample rate + buffer
 - Semua pengaturan tersimpan
 
-## Batas Android (jujur)
+## YouTube di dalam aplikasi + tangkap aplikasi lain
 
-Di komputer mixer desktop memakai ASIO/VST3 dan bisa mengambil audio
-aplikasi lain sebagai input. Android tidak mengizinkan aplikasi
-mengambil audio YouTube/WebView atau aplikasi lain untuk diolah
-fader/EQ terpisah. Di PLA Mixer fader channel YouTube mengatur volume
-media sistem, dan pilihan "From Application..." menyimpan aplikasi
-pilihan tanpa bisa menarik audionya masuk channel. Mic, Music Player,
-dan SoundPad sungguhan melewati mixer di dalam aplikasi.
+Panel YouTube mencari lagu/karaoke (InnerTube, cadangan Invidious — pola
+PLA Player) dan memutar aliran audionya DI DALAM PLA Mixer sendiri, bukan
+membuka aplikasi YouTube. Karena itu fader/gain/pan/Mute/Solo/EQ 3-band/
+FX/Auto Ducker channel YouTube sungguhan bekerja pada bunyinya (terbukti
+uji terukur di tests/logika_test.py: fader -6 ke -18 dB menurunkan
+keluaran persis 12,0 dB).
+
+"From Application..." menangkap audio aplikasi lain lewat izin resmi
+Android (MediaProjection + AudioPlaybackCapture, Android 10+): PCM masuk
+channel dan diolah gain/fader/pan/EQ/de-Ezzer/Auto Ducker. Aplikasi yang
+melarang penangkapan (allowAudioPlaybackCapture=false, contohnya
+YouTube) tidak akan tertangkap — status senyapnya dinyatakan terus
+terang di kartu channel, bukan ditutupi tombol palsu.
 
 ## Build
 

@@ -14,6 +14,9 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.audiofx.Equalizer
+import android.media.audiofx.Visualizer
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -68,6 +71,38 @@ object MixerMath {
     fun faktorDucker(depthDb: Double): Double = dbKeLinear(-abs(depthDb))
     fun koefLowPass(frekuensi: Double, sampleRate: Int): Double =
         1.0 - exp(-2.0 * PI * frekuensi / sampleRate)
+    /**
+     * Kurva fader mixer sungguhan (taper konsol): perjalanan penggeser
+     * tidak lurus dB — daerah sekitar unity (0 dB di 78% perjalanan)
+     * diberi ruang halus, daerah bawah cepat turun ke -60 dB, atas +6 dB.
+     * Titik-titiknya meniru fader mixer digital pada umumnya.
+     */
+    private val TITIK_FADER = listOf(
+        0.00 to -60.0, 0.08 to -45.0, 0.18 to -32.0, 0.30 to -22.0,
+        0.42 to -14.0, 0.54 to -8.0, 0.66 to -4.0, 0.78 to 0.0,
+        0.89 to 3.0, 1.00 to 6.0)
+    fun faderPosisiKeDb(posisi: Double): Double {
+        val p = posisi.coerceIn(0.0, 1.0)
+        for (i in 1 until TITIK_FADER.size) {
+            val (p1, d1) = TITIK_FADER[i]
+            if (p <= p1) {
+                val (p0, d0) = TITIK_FADER[i - 1]
+                return d0 + (d1 - d0) * (p - p0) / (p1 - p0)
+            }
+        }
+        return 6.0
+    }
+    fun faderDbKePosisi(db: Double): Double {
+        val d = db.coerceIn(-60.0, 6.0)
+        for (i in 1 until TITIK_FADER.size) {
+            val (p1, d1) = TITIK_FADER[i]
+            if (d <= d1) {
+                val (p0, d0) = TITIK_FADER[i - 1]
+                return p0 + (p1 - p0) * (d - d0) / (d1 - d0)
+            }
+        }
+        return 1.0
+    }
     fun jepit(x: Double): Double = tanh(x)
 }
 
@@ -117,15 +152,17 @@ class MainActivity : Activity() {
         val PILIHAN_EXT = listOf("None")
         val PILIHAN_FX = listOf("Auto Ducker", "EQ 3-Band", "de-Ezzer")
         const val BATAS_ANDROID =
-            "Batas Android yang jujur: di komputer, mixer desktop memakai ASIO/VST3 dan bisa " +
-            "mengambil audio aplikasi lain (misalnya Brave) sebagai input channel. Android tidak " +
-            "mengizinkan aplikasi mengambil audio YouTube/WebView atau aplikasi lain untuk diolah " +
-            "fader/EQ terpisah, kecuali aplikasi sumber mengizinkan tangkap putar dan pengguna " +
-            "memberi izin tangkap layar. Karena itu di PLA Mixer: YouTube diputar di panel dalam " +
-            "aplikasi dan fader channel YouTube mengatur volume media sistem HP; pilihan " +
-            "\"From Application...\" menyimpan aplikasi pilihan sampeyan, tetapi audionya tidak " +
-            "bisa ditarik masuk channel oleh Android. Mic, Music Player, dan SoundPad sungguhan " +
-            "melewati gain, fader, pan, EQ, dan Auto Ducker di dalam aplikasi ini."
+            "Cara kerja yang jujur: audio YouTube diputar DI DALAM PLA Mixer sendiri " +
+            "(panel YouTube mencari lagu lalu memutar aliran audionya di aplikasi ini, " +
+            "bukan membuka aplikasi YouTube), sehingga fader, gain, pan, Mute, Solo, " +
+            "EQ LOW/MID/HIGH, FX, dan Auto Ducker channel YouTube benar-benar bekerja " +
+            "pada bunyinya. Audio aplikasi lain ditangkap lewat izin resmi Android " +
+            "(dialog persetujuan tangkap + AudioPlaybackCapture, Android 10 ke atas) " +
+            "masuk channel From Application dan melewati fader-nya; tetapi aplikasi " +
+            "sumber boleh melarang penangkapan — contohnya YouTube, audionya ditandai " +
+            "tidak boleh ditangkap, jadi dari aplikasi YouTube yang masuk hanya senyap. " +
+            "Keadaan itu dinyatakan terus terang di kartu channel. Mic, Music Player, " +
+            "dan SoundPad juga sungguhan melewati mixer di dalam aplikasi ini."
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -144,7 +181,6 @@ class MainActivity : Activity() {
     private var duckerRelease = 480
     private var faktorDuckSekarang = 1.0
     private var duckTerakhirAktif = 0L
-    private var volumeSistemSebelumDuck = -1
     // EQ 3-band master/mic
     private var eqLow = 0.0; private var eqMid = 0.0; private var eqHigh = 0.0
     private var deEzzerDaya = false
@@ -160,7 +196,15 @@ class MainActivity : Activity() {
     private var micThread: Thread? = null
     @Volatile private var micDb = -120.0
     private var monitorMic = false
-    // YouTube
+    // YouTube diputar di dalam aplikasi (aliran audio sendiri)
+    private var ytPlayer: MediaPlayer? = null
+    private var ytEq: Equalizer? = null
+    private var ytVisualizer: Visualizer? = null
+    @Volatile private var ytLevelDb = -120.0
+    private var ytJudul = ""
+    private var ytStatus = "Belum ada lagu YouTube diputar di dalam PLA Mixer."
+    private var ytHasil: List<YoutubeAudio.Hasil> = emptyList()
+    private var statusTangkapView: TextView? = null
     private var webView: WebView? = null
     private var dockYoutube = "Dock L"
     private var youtubePenuh = false
@@ -179,6 +223,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         muatPengaturan()
+        TangkapAudio.penyedia = { paramTangkap() }
         akar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(16))
@@ -194,6 +239,9 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         micJalan = false
         player?.release(); padPlayer?.release(); webView?.destroy()
+        try { ytPlayer?.release() } catch (e: Exception) {}
+        try { ytEq?.release() } catch (e: Exception) {}
+        try { ytVisualizer?.release() } catch (e: Exception) {}
         super.onDestroy()
     }
 
@@ -366,6 +414,35 @@ class MainActivity : Activity() {
         return wadah
     }
 
+    /** Fader volume dengan kurva mixer sungguhan; nilai terbaca dalam dB. */
+    private fun penggeserFader(label: String, nilaiDb: Double,
+                               berubah: (Double) -> Unit): LinearLayout {
+        val wadah = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val labelView = teks("$label: ${formatAngka(nilaiDb)} dB")
+        wadah.addView(labelView)
+        val langkah = 600
+        val seek = SeekBar(this).apply {
+            max = langkah
+            progress = (MixerMath.faderDbKePosisi(nilaiDb) * langkah).toInt()
+                .coerceIn(0, langkah)
+            contentDescription = "$label, ${formatAngka(nilaiDb)} dB"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, prog: Int, dariPengguna: Boolean) {
+                val db = MixerMath.faderPosisiKeDb(prog.toDouble() / langkah)
+                labelView.text = "$label: ${formatAngka(db)} dB"
+                seek.contentDescription = "$label, ${formatAngka(db)} dB"
+                berubah(db)
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) { simpanPengaturan() }
+        })
+        wadah.addView(seek)
+        return wadah
+    }
+
     private fun saklar(label: String, nilai: Boolean, berubah: (Boolean) -> Unit): Switch =
         Switch(this).apply {
             text = label; isChecked = nilai; textSize = 17f
@@ -433,14 +510,42 @@ class MainActivity : Activity() {
     private fun panelYoutube(): LinearLayout {
         val wadah = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         wadah.addView(teks("Panel YouTube di dalam mixer", tebal = true))
-        wadah.addView(teks("Cari lagu karaoke, audio YouTube berbunyi lewat volume media HP. " +
-            "Fader channel YouTube mengatur volume media sistem (batas Android, lihat Tentang)."))
+        wadah.addView(teks("Cari lagu karaoke, ketuk hasil untuk memutar AUDIONYA DI DALAM " +
+            "PLA Mixer sendiri (bukan membuka aplikasi YouTube). Karena diputar aplikasi " +
+            "ini, fader, gain, pan, Mute, Solo, EQ LOW/MID/HIGH, FX, dan Auto Ducker " +
+            "channel YouTube benar-benar mengendalikan bunyinya."))
         var queryBaru = queryYoutube
         wadah.addView(isian("Kolom pencarian lagu karaoke YouTube", queryYoutube,
             "Contoh: karaoke dangdut") { queryBaru = it; queryYoutube = it })
-        wadah.addView(tombol("Cari di YouTube") {
-            queryYoutube = queryBaru; simpanPengaturan(); muatYoutube(queryYoutube)
+        wadah.addView(tombol("Cari lagu YouTube, putar di dalam PLA Mixer") {
+            queryYoutube = queryBaru; simpanPengaturan(); cariYoutube()
         })
+        wadah.addView(teks("Status YouTube: $ytStatus"))
+        if (ytJudul.isNotBlank()) wadah.addView(teks("Lagu YouTube sekarang: $ytJudul", tebal = true))
+        wadah.addView(tombol("Putar YouTube di dalam PLA Mixer") {
+            try {
+                if (ytPlayer == null) toast("Cari dan ketuk lagu dulu.")
+                else { ytPlayer?.start(); terapkanVolume(); ytStatus = "Memutar: $ytJudul"; tampilkan() }
+            } catch (e: Exception) { toast("YouTube belum siap diputar.") }
+        })
+        wadah.addView(tombol("Jeda YouTube") {
+            try { ytPlayer?.pause(); ytStatus = "Jeda: $ytJudul"; tampilkan() } catch (e: Exception) {}
+        })
+        wadah.addView(tombol("Berhenti YouTube") {
+            berhentiYoutube(); ytStatus = "Berhenti."; tampilkan()
+        })
+        if (ytHasil.isNotEmpty()) {
+            wadah.addView(teks("Hasil pencarian YouTube, ketuk untuk memutar di dalam aplikasi:",
+                tebal = true))
+            ytHasil.forEach { h ->
+                val durasi = if (h.durasiDetik > 0)
+                    ", ${h.durasiDetik / 60} menit ${h.durasiDetik % 60} detik" else ""
+                wadah.addView(tombol("Putar di dalam PLA Mixer: ${h.judul}" +
+                    (if (h.kanal.isNotBlank()) ", oleh ${h.kanal}" else "") + durasi) {
+                    putarYoutube(h)
+                })
+            }
+        }
         wadah.addView(tombol("Dock L (panel di atas daftar channel)") {
             dockYoutube = "Dock L"; youtubePenuh = false; simpanPengaturan(); tampilkan()
         })
@@ -455,12 +560,174 @@ class MainActivity : Activity() {
         wadah.addView(tombol(if (youtubePenuh) "Keluar Layar Penuh YouTube" else "Layar Penuh YouTube") {
             youtubePenuh = !youtubePenuh; tampilkan()
         })
+        wadah.addView(teks("Tampilan web YouTube di bawah hanya untuk melihat halaman; " +
+            "untuk bunyi yang melewati fader, putar dari daftar hasil di atas."))
         val wv = dapatWebView()
         (wv.parent as? ViewGroup)?.removeView(wv)
         wv.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(if (youtubePenuh) 640 else 320))
         wadah.addView(wv)
         return wadah
+    }
+
+    private fun cariYoutube() {
+        ytStatus = "Mencari \"${queryYoutube}\"..."
+        tampilkan()
+        Thread {
+            try {
+                val hasil = YoutubeAudio.cari(queryYoutube)
+                handler.post {
+                    ytHasil = hasil
+                    ytStatus = "Ditemukan ${hasil.size} lagu. Ketuk satu untuk memutar " +
+                        "di dalam PLA Mixer."
+                    tampilkan()
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    ytStatus = e.message ?: "Pencarian gagal."
+                    toast(ytStatus); tampilkan()
+                }
+            }
+        }.start()
+    }
+
+    private fun putarYoutube(h: YoutubeAudio.Hasil) {
+        ytJudul = h.judul
+        ytStatus = "Mengambil audio \"${h.judul}\" untuk diputar di dalam PLA Mixer..."
+        tampilkan()
+        Thread {
+            try {
+                val url = YoutubeAudio.urlAudio(h.videoId)
+                handler.post { mulaiPutarYoutube(url, h) }
+            } catch (e: Exception) {
+                handler.post {
+                    ytStatus = e.message ?: "Audio tidak bisa diambil."
+                    toast(ytStatus); tampilkan()
+                }
+            }
+        }.start()
+    }
+
+    private fun mulaiPutarYoutube(url: String, h: YoutubeAudio.Hasil) {
+        berhentiYoutube()
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                setDataSource(url)
+                setOnPreparedListener {
+                    it.start(); terapkanVolume(); terapkanEqYoutube()
+                    ytStatus = "Memutar di dalam PLA Mixer: ${h.judul}. " +
+                        "Fader channel YouTube mengendalikan bunyinya."
+                    tampilkan()
+                }
+                setOnCompletionListener {
+                    ytStatus = "Selesai: ${h.judul}"; ytLevelDb = -120.0; tampilkan()
+                }
+                setOnErrorListener { _, _, _ ->
+                    ytStatus = "Aliran audio YouTube gagal diputar. Coba lagu lain."
+                    toast(ytStatus); tampilkan(); true
+                }
+                prepareAsync()
+            }
+            ytPlayer = mp
+            // EQ 3-band sungguhan menempel ke sesi audio pemutar ini
+            try {
+                ytEq = Equalizer(0, mp.audioSessionId).apply { enabled = true }
+            } catch (e: Exception) { ytEq = null }
+            // Meter level sungguhan dari gelombang sesi ini
+            try {
+                ytVisualizer = Visualizer(mp.audioSessionId).apply {
+                    captureSize = Visualizer.getCaptureSizeRange()[0]
+                    setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
+                        override fun onWaveFormDataCapture(v: Visualizer?, wave: ByteArray?,
+                                                           rate: Int) {
+                            if (wave == null || wave.isEmpty()) return
+                            var jumlah = 0.0
+                            for (b in wave) {
+                                val x = (b.toInt() and 0xFF) - 128
+                                jumlah += x * x
+                            }
+                            val rms = sqrt(jumlah / wave.size) / 128.0
+                            ytLevelDb = MixerMath.linearKeDb(rms)
+                        }
+                        override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?,
+                                                      rate: Int) {}
+                    }, Visualizer.getMaxCaptureRate() / 2, true, false)
+                    enabled = true
+                }
+            } catch (e: Exception) { ytVisualizer = null }
+            terapkanVolume(); terapkanEqYoutube()
+        } catch (e: Exception) {
+            ytStatus = "Pemutar YouTube gagal: ${e.message}"
+            toast(ytStatus); tampilkan()
+        }
+    }
+
+    private fun berhentiYoutube() {
+        try { ytPlayer?.stop() } catch (e: Exception) {}
+        try { ytPlayer?.release() } catch (e: Exception) {}
+        try { ytEq?.release() } catch (e: Exception) {}
+        try { ytVisualizer?.release() } catch (e: Exception) {}
+        ytPlayer = null; ytEq = null; ytVisualizer = null; ytLevelDb = -120.0
+    }
+
+    /** EQ LOW/MID/HIGH ke sesi YouTube: slider FX Rack + fader channel LOW/MID/HIGH. */
+    private fun terapkanEqYoutube() {
+        val eq = ytEq ?: return
+        try {
+            val rentang = eq.bandLevelRange
+            val low = eqLow + (kanals.firstOrNull { it.nama == "LOW" }?.faderDb ?: 0.0)
+            val mid = eqMid + (kanals.firstOrNull { it.nama == "MID" }?.faderDb ?: 0.0)
+            val high = eqHigh + (kanals.firstOrNull { it.nama == "HIGH" }?.faderDb ?: 0.0)
+            for (band in 0 until eq.numberOfBands) {
+                val tengah = eq.getCenterFreq(band.toShort()) / 1000 // mHz -> Hz
+                val db = when {
+                    tengah <= 250 -> low
+                    tengah <= 4000 -> mid
+                    else -> high
+                }
+                eq.setBandLevel(band.toShort(),
+                    (db * 100).toInt().coerceIn(rentang[0].toInt(), rentang[1].toInt()).toShort())
+            }
+            eq.enabled = true
+        } catch (e: Exception) {}
+    }
+
+    /** Parameter channel From Application untuk mesin tangkap PCM. */
+    private fun paramTangkap(): TangkapAudio.Param {
+        val k = kanals.firstOrNull { it.input == "From Application..." }
+            ?: return TangkapAudio.Param(0.0, 0.0, 0.0, 0.0, 0.0, false)
+        var g = gainEfektif(k)
+        if (k.fx.contains("Auto Ducker") && duckerDaya) g *= faktorDuckSekarang
+        return TangkapAudio.Param(
+            g * MixerMath.panKiri(k.pan) * 1.414,
+            g * MixerMath.panKanan(k.pan) * 1.414,
+            eqLow + (kanals.firstOrNull { it.nama == "LOW" }?.faderDb ?: 0.0),
+            eqMid + (kanals.firstOrNull { it.nama == "MID" }?.faderDb ?: 0.0),
+            eqHigh + (kanals.firstOrNull { it.nama == "HIGH" }?.faderDb ?: 0.0),
+            deEzzerDaya || k.fx.contains("de-Ezzer"))
+    }
+
+    private fun mintaIzinTangkap() {
+        if (!TangkapAudio.didukung()) {
+            toast("Android di bawah 10 tidak menyediakan penangkapan audio aplikasi lain.")
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 78)
+            toast("Izinkan mikrofon dulu (syarat Android untuk menangkap audio), " +
+                "lalu ketuk lagi Minta izin tangkap.")
+            return
+        }
+        try {
+            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            startActivityForResult(mpm.createScreenCaptureIntent(), 3001)
+        } catch (e: Exception) {
+            toast("Dialog izin tangkap gagal dibuka: ${e.message}")
+        }
     }
 
     private fun dapatWebView(): WebView {
@@ -537,20 +804,33 @@ class MainActivity : Activity() {
         })
         if (k.input == "From Application...") {
             kartu.addView(teks("Aplikasi terpilih: " +
-                if (k.appLabel.isBlank()) "belum dipilih" else k.appLabel))
+                if (k.appLabel.isBlank()) "belum dipilih (boleh kosong, semua aplikasi " +
+                "yang mengizinkan akan tertangkap)" else k.appLabel))
             kartu.addView(tombol("Pilih aplikasi yang sedang berbunyi, ${namaCh(i)}") {
                 pilihAplikasi(i)
             })
             kartu.addView(tombol("Pakai sebagai input (Use as input), ${namaCh(i)}") {
-                if (k.appLabel.isBlank()) toast("Pilih aplikasinya dulu.")
-                else {
-                    simpanPengaturan()
-                    toast("${k.appLabel} tersimpan sebagai input ${namaCh(i)}. " +
-                        "Catatan jujur: Android tidak mengizinkan audionya ditarik masuk channel.")
-                }
+                simpanPengaturan()
+                toast("Input ${namaCh(i)}: From Application. Ketuk Minta izin tangkap " +
+                    "untuk mulai menangkap lewat izin resmi Android.")
             })
-            kartu.addView(teks("Batas Android: pilihan aplikasi tersimpan, tetapi audio aplikasi " +
-                "lain tidak bisa diambil masuk mixer (lihat Tentang dan Batas Android)."))
+            val statusView = teks("Status tangkap: " + TangkapAudio.statusJujur())
+            statusTangkapView = statusView
+            kartu.addView(statusView)
+            kartu.addView(tombol("Minta izin tangkap dan mulai menangkap, ${namaCh(i)}") {
+                mintaIzinTangkap()
+            })
+            kartu.addView(tombol("Berhenti menangkap, ${namaCh(i)}") {
+                TangkapAudio.berhenti(this); tampilkan()
+                toast("Penangkapan dihentikan.")
+            })
+            kartu.addView(teks("Jujur soal penolakan sistem: aplikasi yang melarang " +
+                "penangkapan audionya tidak akan tertangkap — contohnya YouTube " +
+                "(audionya ditandai tidak boleh ditangkap), juga aplikasi film/musik " +
+                "berlisensi ketat umumnya menolak. Yang tertangkap adalah aplikasi " +
+                "yang mengizinkan, misalnya banyak pemutar musik dan game. Untuk " +
+                "YouTube, pakai panel YouTube di dalam PLA Mixer: audionya diputar " +
+                "aplikasi ini sendiri, jadi fader sungguhan bekerja."))
         }
         kartu.addView(pilihan("OUT, output ${namaCh(i)} ${k.nama}", PILIHAN_OUTPUT, k.output) {
             k.output = it; terapkanVolume()
@@ -559,9 +839,8 @@ class MainActivity : Activity() {
         kartu.addView(penggeser("GAIN ${namaCh(i)} ${k.nama}", -24.0, 24.0, k.gainDb, "dB") {
             k.gainDb = it; terapkanVolume()
         })
-        kartu.addView(penggeser("Fader volume ${namaCh(i)} ${k.nama}", -60.0, 6.0, k.faderDb, "dB") {
-            k.faderDb = it; terapkanVolume()
-            if (k.input == "YouTube") aturVolumeMediaDariFader(k)
+        kartu.addView(penggeserFader("Fader volume ${namaCh(i)} ${k.nama}", k.faderDb) {
+            k.faderDb = it; terapkanVolume(); terapkanEqYoutube()
         })
         kartu.addView(penggeser("Pan kiri kanan ${namaCh(i)} ${k.nama}", -50.0, 50.0,
             k.pan.toDouble(), "") { k.pan = it.toInt(); terapkanVolume() })
@@ -679,6 +958,16 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 3001) {
+            if (resultCode == RESULT_OK && data != null) {
+                TangkapAudio.mulai(this, resultCode, data)
+                toast("Izin tangkap diberikan. Putar audio di aplikasi lain, " +
+                    "bunyinya masuk channel From Application dan melewati fader.")
+            } else {
+                toast("Izin tangkap ditolak, audio aplikasi lain tidak ditangkap.")
+            }
+            tampilkan(); return
+        }
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         try {
@@ -782,9 +1071,9 @@ class MainActivity : Activity() {
         akar.addView(teks("EQ 3-Band", besar = true))
         akar.addView(teks("LOW, MID, HIGH untuk mic dan master. Fader channel LOW/MID/HIGH " +
             "di Mixer juga ikut mengatur band-nya."))
-        akar.addView(penggeser("EQ LOW", -24.0, 24.0, eqLow, "dB") { eqLow = it })
-        akar.addView(penggeser("EQ MID", -24.0, 24.0, eqMid, "dB") { eqMid = it })
-        akar.addView(penggeser("EQ HIGH", -24.0, 24.0, eqHigh, "dB") { eqHigh = it })
+        akar.addView(penggeser("EQ LOW", -24.0, 24.0, eqLow, "dB") { eqLow = it; terapkanEqYoutube() })
+        akar.addView(penggeser("EQ MID", -24.0, 24.0, eqMid, "dB") { eqMid = it; terapkanEqYoutube() })
+        akar.addView(penggeser("EQ HIGH", -24.0, 24.0, eqHigh, "dB") { eqHigh = it; terapkanEqYoutube() })
 
         akar.addView(teks("de-Ezzer", besar = true))
         akar.addView(teks("Mengurangi desis S yang terlalu tajam pada mic."))
@@ -962,36 +1251,17 @@ class MainActivity : Activity() {
                     (g * MixerMath.panKanan(k.pan) * 1.414).toFloat().coerceIn(0f, 1f))
             } catch (e: Exception) {}
         }
-    }
-
-    private fun aturVolumeMediaDariFader(k: Kanal) {
-        try {
-            val am = getSystemService(AUDIO_SERVICE) as AudioManager
-            val maks = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val fraksi = ((k.faderDb + 60.0) / 66.0).coerceIn(0.0, 1.0)
-            am.setStreamVolume(AudioManager.STREAM_MUSIC,
-                (fraksi * maks).toInt().coerceIn(0, maks), 0)
-        } catch (e: Exception) {}
-    }
-
-    private fun duckVolumeSistem(aktif: Boolean) {
-        // Channel YouTube ber-FX Auto Ducker: pelankan volume media sistem,
-        // kembalikan persis seperti semula sesudahnya.
-        val kYt = kanalUntuk("YouTube", "YouTube") ?: return
-        if (!kYt.fx.contains("Auto Ducker")) return
-        try {
-            val am = getSystemService(AUDIO_SERVICE) as AudioManager
-            if (aktif && volumeSistemSebelumDuck < 0) {
-                volumeSistemSebelumDuck = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                val maks = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                val target = (volumeSistemSebelumDuck *
-                    MixerMath.faktorDucker(duckerDepth)).toInt().coerceIn(0, maks)
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-            } else if (!aktif && volumeSistemSebelumDuck >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, volumeSistemSebelumDuck, 0)
-                volumeSistemSebelumDuck = -1
-            }
-        } catch (e: Exception) {}
+        // YouTube diputar di dalam aplikasi: fader/gain/pan/Mute/Solo/master/
+        // Auto Ducker diterapkan ke aliran audio aplikasi sendiri.
+        kanalUntuk("YouTube", "YouTube")?.let { k ->
+            var g = min(1.0, gainEfektif(k))
+            if (k.fx.contains("Auto Ducker") && duckerDaya) g *= faktorDuckSekarang
+            try {
+                ytPlayer?.setVolume(
+                    (g * MixerMath.panKiri(k.pan) * 1.414).toFloat().coerceIn(0f, 1f),
+                    (g * MixerMath.panKanan(k.pan) * 1.414).toFloat().coerceIn(0f, 1f))
+            } catch (e: Exception) {}
+        }
     }
 
     private fun perbaruiMeterDanDucker() {
@@ -1019,7 +1289,6 @@ class MainActivity : Activity() {
             faktorDuckSekarang < target -> min(target, faktorDuckSekarang + langkah)
             else -> faktorDuckSekarang
         }
-        duckVolumeSistem(duckerDaya && target < 1.0)
         terapkanVolume()
         // --- meter + posisi player ---
         meterViews.forEach { (i, view) ->
@@ -1033,10 +1302,17 @@ class MainActivity : Activity() {
                 k.input == "SoundPad" ->
                     if (try { padPlayer?.isPlaying == true } catch (e: Exception) { false })
                         -15.0 + k.faderDb else -120.0
+                k.input == "YouTube" ->
+                    if (try { ytPlayer?.isPlaying == true } catch (e: Exception) { false })
+                        max(-120.0, ytLevelDb + k.faderDb) else -120.0
+                k.input == "From Application..." ->
+                    if (TangkapAudio.berjalan)
+                        max(-120.0, TangkapAudio.levelDb + k.faderDb) else -120.0
                 else -> -120.0
             }
             view.text = "Meter level ${namaCh(i)} ${k.nama}: ${formatAngka(level)} dB"
         }
+        statusTangkapView?.text = "Status tangkap: " + TangkapAudio.statusJujur()
         try {
             val p = player
             if (p != null && posisiPlayerView != null) {
@@ -1110,8 +1386,8 @@ class MainActivity : Activity() {
             val masuk = ShortArray(bufSampel)
             val keluar = ShortArray(bufSampel * 2)
             var lpLow = 0.0; var lpHigh = 0.0; var envHigh = 0.0
-            val aLow = MixerMath.koefLowPass(200.0, sr)
-            val aHigh = MixerMath.koefLowPass(4000.0, sr)
+            val aLow = MixerMath.koefLowPass(150.0, sr)
+            val aHigh = MixerMath.koefLowPass(6000.0, sr)
             while (micJalan) {
                 val n = record.read(masuk, 0, masuk.size)
                 if (n <= 0) continue
@@ -1139,7 +1415,7 @@ class MainActivity : Activity() {
                     val mid = x - low - high
                     envHigh = max(abs(high), envHigh * 0.999)
                     var gHigh = gHighAwal
-                    if (pakaiDeEzzer && envHigh > 0.25) gHigh *= 0.4
+                    if (pakaiDeEzzer && envHigh > 0.12) gHigh *= 0.4
                     val y = if (pakaiEq) low * gLow + mid * gMid + high * gHigh else x
                     val v = MixerMath.jepit(y * g)
                     keluar[i * 2] = (v * MixerMath.panKiri(pan) * 1.414 * 32767)

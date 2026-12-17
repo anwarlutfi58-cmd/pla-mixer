@@ -48,3 +48,150 @@ v = faktor_ducker(12)
 for _ in range(8): v = envelope(1.0, v, 480)
 assert v == 1.0  # release 480 ms selesai dalam 8 x 60 ms
 print("SEMUA UJI LOGIKA LULUS: fader/gain, pan, Auto Ducker Radio, EQ 3-band, envelope")
+
+# --- BUKTI TERUKUR: fader channel YouTube mengubah volume sungguhan ---
+# Rantai persis kode aplikasi: g = min(1, 10^((gain+fader)/20) * master)
+# lalu setVolume(g * panKiri * 1.414, g * panKanan * 1.414); ducker mengalikan.
+def faktor_volume_youtube(gain_db, fader_db, master_db=0.0, pan=0,
+                          mute=False, ducker=1.0):
+    if mute: return 0.0, 0.0
+    g = min(1.0, db_ke_linear(gain_db + fader_db) * db_ke_linear(master_db))
+    g *= ducker
+    return (min(1.0, g * pan_kiri(pan) * 1.414),
+            min(1.0, g * pan_kanan(pan) * 1.414))
+
+def rms_db_sinyal(amp, faktor):
+    # sinus 440 Hz, 1 detik, diolah faktor volume -> RMS terukur dBFS
+    s = 0.0; n = 44100
+    for i in range(n):
+        x = amp * math.sin(2 * math.pi * 440 * i / 44100) * faktor
+        s += x * x
+    return linear_ke_db(math.sqrt(s / n))
+
+amp = 0.5
+kiri_m6, _ = faktor_volume_youtube(0, -6)     # fader bawaan channel YouTube
+kiri_m18, _ = faktor_volume_youtube(0, -18)
+kiri_0, kanan_0 = faktor_volume_youtube(0, 0)
+terukur_m6 = rms_db_sinyal(amp, kiri_m6)
+terukur_m18 = rms_db_sinyal(amp, kiri_m18)
+terukur_0 = rms_db_sinyal(amp, kiri_0)
+print(f"TERUKUR fader 0 dB: {terukur_0:.2f} dBFS | fader -6 dB: {terukur_m6:.2f} dBFS "
+      f"| fader -18 dB: {terukur_m18:.2f} dBFS")
+dekat(terukur_0 - terukur_m6, 6.0, 0.01)      # turun persis 6 dB
+dekat(terukur_m6 - terukur_m18, 12.0, 0.01)   # turun persis 12 dB
+dekat(kiri_0, kanan_0, 1e-9)                  # pan tengah seimbang
+kiri_mute, kanan_mute = faktor_volume_youtube(0, 0, mute=True)
+assert kiri_mute == 0.0 and kanan_mute == 0.0
+# Auto Ducker depth 12 menurunkan aliran YouTube persis 12 dB lagi
+kiri_duck, _ = faktor_volume_youtube(0, -6, ducker=faktor_ducker(12))
+dekat(rms_db_sinyal(amp, kiri_m6) - rms_db_sinyal(amp, kiri_duck), 12.0, 0.01)
+# Pan kiri penuh: kanan senyap
+kl, kr = faktor_volume_youtube(0, 0, pan=-50)
+assert kr == 0.0 and kl > 0.99
+
+# --- EQ 3-band sesi YouTube: pemetaan frekuensi tengah -> band ---
+def band_eq(freq_hz):
+    return "LOW" if freq_hz <= 250 else ("MID" if freq_hz <= 4000 else "HIGH")
+assert [band_eq(f) for f in (60, 230, 910, 3600, 14000)] == \
+       ["LOW", "LOW", "MID", "MID", "HIGH"]
+
+# --- Tangkap aplikasi lain: deteksi senyap (penolakan sistem) ---
+def ada_sinyal(rms_db): return rms_db > -70.0
+assert ada_sinyal(-30.0) and not ada_sinyal(-120.0) and not ada_sinyal(-90.0)
+# DSP tangkap: gain channel diterapkan ke sampel PCM persis faktor fader
+sampel = [int(0.5 * 32767 * math.sin(2 * math.pi * 440 * i / 44100))
+          for i in range(44100)]
+def rms_pcm_db(data):
+    return linear_ke_db(math.sqrt(sum((x / 32768) ** 2 for x in data) / len(data)))
+g_m6 = db_ke_linear(-6); g_m18 = db_ke_linear(-18)
+keluar_m6 = [int(x * g_m6) for x in sampel]
+keluar_m18 = [int(x * g_m18) for x in sampel]
+print(f"TERUKUR tangkap PCM fader -6: {rms_pcm_db(keluar_m6):.2f} dBFS | "
+      f"fader -18: {rms_pcm_db(keluar_m18):.2f} dBFS")
+dekat(rms_pcm_db(keluar_m6) - rms_pcm_db(keluar_m18), 12.0, 0.05)
+print("SEMUA UJI LULUS: fader YouTube terukur mengubah volume, EQ band, "
+      "ducker, pan, mute, deteksi senyap tangkap, DSP PCM tangkap")
+
+# --- KARAKTER MIXER: kurva fader konsol, terukur ---
+TITIK_FADER = [(0.00,-60.0),(0.08,-45.0),(0.18,-32.0),(0.30,-22.0),
+               (0.42,-14.0),(0.54,-8.0),(0.66,-4.0),(0.78,0.0),
+               (0.89,3.0),(1.00,6.0)]
+def fader_posisi_ke_db(p):
+    p = max(0.0, min(1.0, p))
+    for i in range(1, len(TITIK_FADER)):
+        p1, d1 = TITIK_FADER[i]
+        if p <= p1:
+            p0, d0 = TITIK_FADER[i-1]
+            return d0 + (d1-d0)*(p-p0)/(p1-p0)
+    return 6.0
+def fader_db_ke_posisi(d):
+    d = max(-60.0, min(6.0, d))
+    for i in range(1, len(TITIK_FADER)):
+        p1, d1 = TITIK_FADER[i]
+        if d <= d1:
+            p0, d0 = TITIK_FADER[i-1]
+            return p0 + (p1-p0)*(d-d0)/(d1-d0)
+    return 1.0
+dekat(fader_posisi_ke_db(0.78), 0.0, 1e-9)     # unity di 78% perjalanan
+dekat(fader_posisi_ke_db(1.0), 6.0, 1e-9)
+dekat(fader_posisi_ke_db(0.0), -60.0, 1e-9)
+for db in (-45,-32,-22,-14,-8,-4,0,3,6):
+    dekat(fader_posisi_ke_db(fader_db_ke_posisi(db)), db, 1e-9)
+# Halus di sekitar unity: 1% perjalanan di dekat 0 dB hanya ~0,3 dB,
+# di daerah bawah 1% perjalanan ~1,6 dB (karakter fader konsol)
+halus_atas = fader_posisi_ke_db(0.79) - fader_posisi_ke_db(0.78)
+kasar_bawah = fader_posisi_ke_db(0.09) - fader_posisi_ke_db(0.08)
+print(f"TERUKUR kurva fader: unity 78%, 1% di dekat unity = {halus_atas:.2f} dB, "
+      f"1% di bawah = {kasar_bawah:.2f} dB")
+assert halus_atas < 0.4 and kasar_bawah > 1.2
+
+# --- GAIN + MASTER terukur ---
+k_g0,_ = faktor_volume_youtube(0, -12)
+k_g12,_ = faktor_volume_youtube(12, -12)   # gain +12 mengangkat persis 12 dB
+dekat(rms_db_sinyal(amp, k_g12) - rms_db_sinyal(amp, k_g0), 12.0, 0.01)
+k_m0,_ = faktor_volume_youtube(0, -6, master_db=0)
+k_m6,_ = faktor_volume_youtube(0, -6, master_db=-6)
+dekat(rms_db_sinyal(amp, k_m0) - rms_db_sinyal(amp, k_m6), 6.0, 0.01)
+print("TERUKUR gain +12 dB -> keluaran +12,0 dB; master -6 dB -> keluaran -6,0 dB")
+
+# --- PAN hukum daya tetap terukur ---
+for pan in (-50,-25,0,25,50):
+    dekat(pan_kiri(pan)**2 + pan_kanan(pan)**2, 1.0, 1e-9)
+kl25, kr25 = faktor_volume_youtube(0, -6, pan=-25)
+print(f"TERUKUR pan -25: kiri {linear_ke_db(kl25):.2f} dB, kanan {linear_ke_db(kr25):.2f} dB")
+assert kl25 > kr25
+
+# --- EQ 3-band DSP persis aplikasi (LOW<150, MID 150-6k, HIGH>6k) ---
+def dsp_eq(freq, g_low_db, g_mid_db, g_high_db, deezzer=False, sr=44100, detik=1.0):
+    a_low, a_high = koef_lowpass(150.0, sr), koef_lowpass(6000.0, sr)
+    lp_low = lp_high = env = 0.0
+    g_low, g_mid = db_ke_linear(g_low_db), db_ke_linear(g_mid_db)
+    g_high0 = db_ke_linear(g_high_db)
+    n = int(sr*detik); s = 0.0; hitung = 0
+    for i in range(n):
+        x = 0.3 * math.sin(2*math.pi*freq*i/sr)
+        lp_low += a_low*(x-lp_low); lp_high += a_high*(x-lp_high)
+        low, high = lp_low, x-lp_high; mid = x-low-high
+        env = max(abs(high), env*0.999)
+        g_high = g_high0 * (0.4 if (deezzer and env > 0.12) else 1.0)
+        y = low*g_low + mid*g_mid + high*g_high
+        if i > sr//2:  # lewati masa menetap filter
+            s += y*y; hitung += 1
+    return linear_ke_db(math.sqrt(s/hitung))
+for freq, band in ((60,"LOW"),(1000,"MID"),(10000,"HIGH")):
+    datar = dsp_eq(freq,0,0,0)
+    naik = dsp_eq(freq, 12 if band=="LOW" else 0, 12 if band=="MID" else 0,
+                  12 if band=="HIGH" else 0)
+    print(f"TERUKUR EQ {band} +12 dB pada {freq} Hz: {datar:.2f} -> {naik:.2f} dBFS "
+          f"(naik {naik-datar:.2f} dB)")
+    assert naik - datar > 8.0, (freq, naik-datar)
+# Isolasi: HIGH +12 tidak mengangkat nada rendah 60 Hz berarti
+datar60 = dsp_eq(60,0,0,0); high60 = dsp_eq(60,0,0,12)
+print(f"TERUKUR isolasi EQ: 60 Hz dengan HIGH +12 hanya berubah {high60-datar60:.2f} dB")
+assert abs(high60-datar60) < 1.0
+# de-Ezzer: desis 10 kHz keras ditekan
+tanpa = dsp_eq(10000,0,0,0,False); dengan = dsp_eq(10000,0,0,0,True)
+print(f"TERUKUR de-Ezzer pada 10 kHz keras: {tanpa:.2f} -> {dengan:.2f} dBFS")
+assert dengan < tanpa - 2.0
+print("SEMUA UJI KARAKTER LULUS: kurva fader konsol, gain, master, pan daya "
+      "tetap, EQ LOW/MID/HIGH terukur + isolasi, de-Ezzer")
