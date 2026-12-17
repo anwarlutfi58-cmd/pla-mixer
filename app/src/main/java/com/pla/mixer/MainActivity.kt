@@ -14,20 +14,14 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.MediaRecorder
-import android.media.audiofx.Equalizer
-import android.media.audiofx.Visualizer
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -41,7 +35,6 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLEncoder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -145,24 +138,31 @@ data class Kanal(
 class MainActivity : Activity() {
     companion object {
         val PILIHAN_INPUT = listOf(
-            "None", "Mic HP", "Stereo Input", "Music Player", "YouTube",
-            "SoundPad", "Browser Audio", "From Application..."
+            "None", "Mic HP", "Music Player", "SoundPad", "From Application..."
         )
         val PILIHAN_OUTPUT = listOf("Master", "None")
         val PILIHAN_EXT = listOf("None")
         val PILIHAN_FX = listOf("Auto Ducker", "EQ 3-Band", "de-Ezzer")
         const val BATAS_ANDROID =
-            "Cara kerja yang jujur: audio YouTube diputar DI DALAM PLA Mixer sendiri " +
-            "(panel YouTube mencari lagu lalu memutar aliran audionya di aplikasi ini, " +
-            "bukan membuka aplikasi YouTube), sehingga fader, gain, pan, Mute, Solo, " +
-            "EQ LOW/MID/HIGH, FX, dan Auto Ducker channel YouTube benar-benar bekerja " +
-            "pada bunyinya. Audio aplikasi lain ditangkap lewat izin resmi Android " +
-            "(dialog persetujuan tangkap + AudioPlaybackCapture, Android 10 ke atas) " +
-            "masuk channel From Application dan melewati fader-nya; tetapi aplikasi " +
-            "sumber boleh melarang penangkapan — contohnya YouTube, audionya ditandai " +
-            "tidak boleh ditangkap, jadi dari aplikasi YouTube yang masuk hanya senyap. " +
-            "Keadaan itu dinyatakan terus terang di kartu channel. Mic, Music Player, " +
-            "dan SoundPad juga sungguhan melewati mixer di dalam aplikasi ini."
+            "Cara kerja yang jujur: PLA Mixer adalah mixer dan equalizer GLOBAL, " +
+            "seperti equalizer pla-Manager. Putar lagu di aplikasi mana pun — " +
+            "YouTube, pemutar musik, apa pun — lalu fader LOW, MID, HIGH, MASTER, " +
+            "gain, pan global, Mute dan Solo kelompok band, Bass Boost, dan " +
+            "Auto Ducker di aplikasi ini mengontrol bunyi keseluruhan HP tanpa " +
+            "membuka aplikasi yang memutar. Tidak ada pemutar YouTube tertanam " +
+            "di sini. Batas Android yang dinyatakan terus terang: fader, pan, " +
+            "Mute, dan Solo terpisah untuk tiap aplikasi lain tidak diizinkan " +
+            "Android bagi aplikasi pihak ketiga, jadi kontrolnya global, bukan " +
+            "per aplikasi — tidak ada tombol palsu yang mengaku per aplikasi. " +
+            "Pan global paling dalam meredam sisi yang ditinggalkan 24 dB, " +
+            "batas alat equalizer global, bukan senyap mutlak. Sebagian HP/ROM " +
+            "membatasi efek global aplikasi pihak ketiga; status tempelan sesi " +
+            "ditampilkan apa adanya di halaman Mixer. Mic, Music Player, dan " +
+            "SoundPad berbunyi dari aplikasi ini sendiri melewati channelnya, " +
+            "dan bunyinya ikut dibentuk mixer global. From Application " +
+            "menangkap audio aplikasi lain lewat izin resmi Android sebagai " +
+            "pendukung; aplikasi yang melarang penangkapan seperti YouTube " +
+            "tetap tidak tertangkap, dan itu dinyatakan di kartu channel."
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -196,19 +196,11 @@ class MainActivity : Activity() {
     private var micThread: Thread? = null
     @Volatile private var micDb = -120.0
     private var monitorMic = false
-    // YouTube diputar di dalam aplikasi (aliran audio sendiri)
-    private var ytPlayer: MediaPlayer? = null
-    private var ytEq: Equalizer? = null
-    private var ytVisualizer: Visualizer? = null
-    @Volatile private var ytLevelDb = -120.0
-    private var ytJudul = ""
-    private var ytStatus = "Belum ada lagu YouTube diputar di dalam PLA Mixer."
-    private var ytHasil: List<YoutubeAudio.Hasil> = emptyList()
-    private var statusTangkapView: TextView? = null
-    private var webView: WebView? = null
-    private var dockYoutube = "Dock L"
-    private var youtubePenuh = false
-    private var queryYoutube = "karaoke"
+    private val statusTangkapViews = mutableMapOf<Int, TextView>()
+    // Mixer/equalizer GLOBAL (semua aplikasi, seperti equalizer pla-Manager)
+    private var globalAktif = false
+    private var bassBoostGlobal = 0
+    private var statusGlobalView: TextView? = null
     // Audio I/O & scenes
     private var ioInput = "Mic HP"
     private var ioOutput = "Speaker HP"
@@ -223,7 +215,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         muatPengaturan()
-        TangkapAudio.penyedia = { paramTangkap() }
+        TangkapAudio.penyedia = { paket -> paramTangkap(paket) }
+        terapkanGlobal()
         akar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(16))
@@ -238,10 +231,7 @@ class MainActivity : Activity() {
     override fun onPause() { super.onPause(); simpanPengaturan() }
     override fun onDestroy() {
         micJalan = false
-        player?.release(); padPlayer?.release(); webView?.destroy()
-        try { ytPlayer?.release() } catch (e: Exception) {}
-        try { ytEq?.release() } catch (e: Exception) {}
-        try { ytVisualizer?.release() } catch (e: Exception) {}
+        player?.release(); padPlayer?.release()
         super.onDestroy()
     }
 
@@ -253,8 +243,7 @@ class MainActivity : Activity() {
 
     private fun kanalBawaan(): MutableList<Kanal> = mutableListOf(
         Kanal("Mic", "Mic HP", faderDb = 0.0),
-        Kanal("Stereo Input", "Stereo Input", faderDb = -6.0),
-        Kanal("YouTube", "YouTube", faderDb = -6.0),
+        Kanal("Music Player", "Music Player", faderDb = -6.0),
         Kanal("LOW", "None", faderDb = 0.0),
         Kanal("MID", "None", faderDb = 0.0),
         Kanal("HIGH", "None", faderDb = 0.0),
@@ -272,6 +261,10 @@ class MainActivity : Activity() {
                 for (i in 0 until arr.length()) kanals.add(Kanal.dariJson(arr.getJSONObject(i)))
             } catch (e: Exception) { kanals.clear() }
         }
+        // Migrasi arah global: channel YouTube tertanam dibuang, input
+        // lama yang tidak ada lagi (Stereo Input/Browser Audio) jadi None.
+        kanals.removeAll { it.input == "YouTube" }
+        kanals.forEach { if (it.input !in PILIHAN_INPUT) it.input = "None" }
         if (kanals.isEmpty()) kanals.addAll(kanalBawaan())
         duckerDaya = p.getBoolean("duckDaya", true)
         duckerPreset = p.getString("duckPreset", "Radio") ?: "Radio"
@@ -291,8 +284,8 @@ class MainActivity : Activity() {
             padNama[i] = p.getString("padNama$i", "Pad ${i + 1}") ?: "Pad ${i + 1}"
             padUri[i] = p.getString("padUri$i", "") ?: ""
         }
-        dockYoutube = p.getString("dockYoutube", "Dock L") ?: "Dock L"
-        queryYoutube = p.getString("queryYoutube", "karaoke") ?: "karaoke"
+        globalAktif = p.getBoolean("globalAktif", false)
+        bassBoostGlobal = p.getInt("bassBoostGlobal", 0).coerceIn(0, 1000)
         ioInput = p.getString("ioInput", "Mic HP") ?: "Mic HP"
         ioOutput = p.getString("ioOutput", "Speaker HP") ?: "Speaker HP"
         sampleRate = p.getInt("sampleRate", 44100)
@@ -319,7 +312,8 @@ class MainActivity : Activity() {
         e.putFloat("eqHigh", eqHigh.toFloat()); e.putBoolean("deEzzer", deEzzerDaya)
         e.putString("playerUri", playerUri); e.putString("playerNama", playerNama)
         for (i in 0 until 8) { e.putString("padNama$i", padNama[i]); e.putString("padUri$i", padUri[i]) }
-        e.putString("dockYoutube", dockYoutube); e.putString("queryYoutube", queryYoutube)
+        e.putBoolean("globalAktif", globalAktif)
+        e.putInt("bassBoostGlobal", bassBoostGlobal)
         e.putString("ioInput", ioInput); e.putString("ioOutput", ioOutput)
         e.putInt("sampleRate", sampleRate); e.putInt("bufferMs", bufferMs)
         val so = JSONObject(); scenes.forEach { (k, v) -> so.put(k, v) }
@@ -459,8 +453,8 @@ class MainActivity : Activity() {
 
     // ---------- navigasi ----------
     private fun tampilkan() {
-        meterViews.clear(); posisiPlayerView = null; seekPlayerView = null
-        (webView?.parent as? ViewGroup)?.removeView(webView)
+        meterViews.clear(); statusTangkapViews.clear()
+        posisiPlayerView = null; seekPlayerView = null; statusGlobalView = null
         akar.removeAllViews()
         when (bagian) {
             "menu" -> tampilMenu()
@@ -482,8 +476,10 @@ class MainActivity : Activity() {
 
     private fun tampilMenu() {
         akar.addView(teks("PLA Mixer", besar = true))
-        akar.addView(teks("Mixer digital untuk HP: channel tidak terbatas, YouTube di dalam mixer, " +
-            "Music Player, SoundPad, mic, FX Rack, Routing, Scenes, dan Audio I/O."))
+        akar.addView(teks("Mixer dan equalizer GLOBAL untuk HP: putar lagu di aplikasi " +
+            "mana pun, kontrol bunyinya dari sini — fader LOW, MID, HIGH, MASTER, " +
+            "Bass Boost, dan Auto Ducker berlaku untuk semua aplikasi, seperti " +
+            "equalizer pla-Manager."))
         akar.addView(tombol("Mixer") { bagian = "mixer"; tampilkan() })
         akar.addView(tombol("Player") { bagian = "player"; tampilkan() })
         akar.addView(tombol("FX Rack") { bagian = "fxrack"; tampilkan() })
@@ -497,223 +493,177 @@ class MainActivity : Activity() {
     private fun tampilTentang() {
         kepala("Tentang dan Batas Android")
         akar.addView(teks("PLA Mixer terinspirasi tutorial \"Fitur Baru! Setel Youtube di Mixer " +
-            "Digital ArSonMix\" dari channel SonKuPik (Mas Ari). Kontrolnya mengikuti video: " +
-            "tab Mixer, Player, FX Rack, Routing, Scenes, Audio I/O; channel bergeser per " +
-            "halaman; input None, Music Player, SoundPad, Browser Audio, From Application...; " +
-            "panel YouTube Dock L, Dock R, Float, layar penuh; Auto Ducker preset Radio."))
+            "Digital ArSonMix\" dari channel SonKuPik (Mas Ari), lalu diarahkan Lutfi " +
+            "menjadi mixer dan equalizer GLOBAL seperti equalizer pla-Manager: " +
+            "YouTube tidak ditanam di dalam aplikasi, karena lagu diputar di " +
+            "aplikasi masing-masing dan dikontrol dari sini."))
         akar.addView(teks(BATAS_ANDROID))
         akar.addView(teks("Peringatan mic: pakai headphone saat monitor mic menyala supaya " +
             "tidak dengung (feedback) dari speaker ke mic."))
     }
 
-    // ---------- MIXER ----------
-    private fun panelYoutube(): LinearLayout {
-        val wadah = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        wadah.addView(teks("Panel YouTube di dalam mixer", tebal = true))
-        wadah.addView(teks("Cari lagu karaoke, ketuk hasil untuk memutar AUDIONYA DI DALAM " +
-            "PLA Mixer sendiri (bukan membuka aplikasi YouTube). Karena diputar aplikasi " +
-            "ini, fader, gain, pan, Mute, Solo, EQ LOW/MID/HIGH, FX, dan Auto Ducker " +
-            "channel YouTube benar-benar mengendalikan bunyinya."))
-        var queryBaru = queryYoutube
-        wadah.addView(isian("Kolom pencarian lagu karaoke YouTube", queryYoutube,
-            "Contoh: karaoke dangdut") { queryBaru = it; queryYoutube = it })
-        wadah.addView(tombol("Cari lagu YouTube, putar di dalam PLA Mixer") {
-            queryYoutube = queryBaru; simpanPengaturan(); cariYoutube()
-        })
-        wadah.addView(teks("Status YouTube: $ytStatus"))
-        if (ytJudul.isNotBlank()) wadah.addView(teks("Lagu YouTube sekarang: $ytJudul", tebal = true))
-        wadah.addView(tombol("Putar YouTube di dalam PLA Mixer") {
-            try {
-                if (ytPlayer == null) toast("Cari dan ketuk lagu dulu.")
-                else { ytPlayer?.start(); terapkanVolume(); ytStatus = "Memutar: $ytJudul"; tampilkan() }
-            } catch (e: Exception) { toast("YouTube belum siap diputar.") }
-        })
-        wadah.addView(tombol("Jeda YouTube") {
-            try { ytPlayer?.pause(); ytStatus = "Jeda: $ytJudul"; tampilkan() } catch (e: Exception) {}
-        })
-        wadah.addView(tombol("Berhenti YouTube") {
-            berhentiYoutube(); ytStatus = "Berhenti."; tampilkan()
-        })
-        if (ytHasil.isNotEmpty()) {
-            wadah.addView(teks("Hasil pencarian YouTube, ketuk untuk memutar di dalam aplikasi:",
-                tebal = true))
-            ytHasil.forEach { h ->
-                val durasi = if (h.durasiDetik > 0)
-                    ", ${h.durasiDetik / 60} menit ${h.durasiDetik % 60} detik" else ""
-                wadah.addView(tombol("Putar di dalam PLA Mixer: ${h.judul}" +
-                    (if (h.kanal.isNotBlank()) ", oleh ${h.kanal}" else "") + durasi) {
-                    putarYoutube(h)
-                })
+    // ---------- MIXER GLOBAL + CHANNEL PER APLIKASI ----------
+    private var layananGlobalJalan = false
+    private var cobaLayananTerakhirMs = 0L
+    private var paketMintaIzin = ""
+
+    private fun kanalBand(nama: String): Kanal? =
+        kanals.firstOrNull { it.nama.equals(nama, true) }
+
+    /** Hitung setelan global dari channel LOW/MID/HIGH/MASTER + FX Rack. */
+    private fun hitungSetelanGlobal(): SetelanGlobal {
+        val low = kanalBand("LOW"); val mid = kanalBand("MID")
+        val high = kanalBand("HIGH"); val master = kanalMaster()
+        val duckDb = if (duckerDaya) {
+            val db = MixerMath.linearKeDb(faktorDuckSekarang)
+            // kuantisasi 1 dB supaya mesin tidak dibuat ulang tiap langkah kecil
+            kotlin.math.round(db).coerceIn(-24.0, 0.0)
+        } else 0.0
+        return SetelanGlobal(
+            aktif = globalAktif,
+            lowDb = eqLow + (low?.gainDb ?: 0.0) + (low?.faderDb ?: 0.0),
+            midDb = eqMid + (mid?.gainDb ?: 0.0) + (mid?.faderDb ?: 0.0),
+            highDb = eqHigh + (high?.gainDb ?: 0.0) + (high?.faderDb ?: 0.0),
+            masterDb = (master?.gainDb ?: 0.0) + (master?.faderDb ?: 0.0),
+            bassBoost = bassBoostGlobal,
+            panMaster = master?.pan ?: 0,
+            panLow = low?.pan ?: 0, panMid = mid?.pan ?: 0, panHigh = high?.pan ?: 0,
+            muteMaster = master?.mute ?: false,
+            muteLow = low?.mute ?: false, muteMid = mid?.mute ?: false,
+            muteHigh = high?.mute ?: false,
+            soloLow = low?.solo ?: false, soloMid = mid?.solo ?: false,
+            soloHigh = high?.solo ?: false,
+            duckDb = duckDb
+        )
+    }
+
+    /** Terapkan setelan global ke mesin; nyalakan/matikan layanannya. */
+    private fun terapkanGlobal() {
+        MesinGlobal.setelan = hitungSetelanGlobal()
+        if (globalAktif) {
+            if (!layananGlobalJalan &&
+                System.currentTimeMillis() - cobaLayananTerakhirMs > 10000) {
+                cobaLayananTerakhirMs = System.currentTimeMillis()
+                layananGlobalJalan = true
+                val intent = Intent(this, LayananGlobal::class.java)
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+                    else startService(intent)
+                } catch (e: Exception) { layananGlobalJalan = false }
+            }
+            MesinGlobal.terapkanSemua()
+        } else {
+            if (layananGlobalJalan) {
+                layananGlobalJalan = false
+                try { stopService(Intent(this, LayananGlobal::class.java)) }
+                catch (e: Exception) { }
+            }
+            MesinGlobal.lepasSemua()
+        }
+        statusGlobalView?.text = teksStatusGlobal()
+    }
+
+    private fun teksStatusGlobal(): String {
+        if (!globalAktif) return "Status mixer global: mati. Nyalakan saklarnya, " +
+            "lalu putar lagu di aplikasi mana pun dan geser fader LOW, MID, " +
+            "HIGH, atau MASTER — bunyinya berubah dari sini."
+        return "Status mixer global: menyala, mesin ${MesinGlobal.labelMesin()}. " +
+            "Sesi global " +
+            (if (MesinGlobal.sesiGlobalMenempel()) "menempel" else "belum menempel") +
+            "; ${MesinGlobal.jumlahSesiLain()} sesi aplikasi lain sedang ditempeli. " +
+            "Fader LOW, MID, HIGH, MASTER, gain, pan global, Bass Boost, dan " +
+            "Auto Ducker mengontrol bunyi semua aplikasi."
+    }
+
+    /** Segarkan seperti equalizer pla-Manager: semua kembali normal. */
+    private fun segarkanGlobal() {
+        listOf("LOW", "MID", "HIGH").forEach { nama ->
+            kanalBand(nama)?.apply {
+                gainDb = 0.0; faderDb = 0.0; pan = 0; mute = false; solo = false
             }
         }
-        wadah.addView(tombol("Dock L (panel di atas daftar channel)") {
-            dockYoutube = "Dock L"; youtubePenuh = false; simpanPengaturan(); tampilkan()
+        kanalMaster()?.apply {
+            gainDb = 0.0; faderDb = 0.0; pan = 0; mute = false; solo = false
+        }
+        eqLow = 0.0; eqMid = 0.0; eqHigh = 0.0; bassBoostGlobal = 0
+        simpanPengaturan()
+        terapkanGlobal()
+        if (globalAktif) {
+            val n = MesinGlobal.segarkanTempelan()
+            toast("Mixer global dikembalikan ke normal, menempel di $n sesi.")
+        } else {
+            toast("Mixer global dikembalikan ke normal. Efeknya sedang mati; " +
+                "nyalakan saklarnya bila ingin mendengarnya.")
+        }
+        tampilkan()
+    }
+
+    private fun bagianGlobal(): LinearLayout {
+        val wadah = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wadah.addView(teks("Mixer Global (semua aplikasi)", besar = true))
+        wadah.addView(teks("Putar lagu di aplikasi mana pun — YouTube, pemutar " +
+            "musik, apa pun — lalu kontrol bunyinya dari sini. Fader channel " +
+            "LOW, MID, HIGH, dan MASTER di bawah adalah kontrol globalnya, " +
+            "seperti equalizer pla-Manager. Channel per aplikasi juga ada: " +
+            "tambah channel From Application, pilih aplikasinya, bunyinya " +
+            "ditangkap lewat izin resmi dan melewati fader channel itu."))
+        wadah.addView(saklar("Mixer Global, equalizer untuk semua aplikasi", globalAktif) {
+            globalAktif = it
+            if (it && android.os.Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 79)
+            }
+            simpanPengaturan(); terapkanGlobal(); tampilkan()
+            toast(if (it) "Mixer Global menyala. Putar lagu di aplikasi lain, " +
+                "geser fader LOW, MID, HIGH, atau MASTER."
+            else "Mixer Global mati, semua tempelan dilepas.")
         })
-        wadah.addView(tombol("Dock R (panel di bawah daftar channel)") {
-            dockYoutube = "Dock R"; youtubePenuh = false; simpanPengaturan(); tampilkan()
+        val status = teks(teksStatusGlobal())
+        statusGlobalView = status
+        wadah.addView(status)
+        wadah.addView(tombol("Segarkan equalizer, kembalikan semua band ke normal") {
+            segarkanGlobal()
         })
-        wadah.addView(tombol("Float (panel melayang, jendela terpisah)") {
-            dockYoutube = "Float"; simpanPengaturan()
-            startActivity(Intent(this, FloatActivity::class.java)
-                .putExtra("query", queryYoutube))
+        wadah.addView(tombol("+ Channel Aplikasi (From Application)") {
+            kanals.add(Kanal("Aplikasi ${kanals.size + 1}", "From Application...",
+                faderDb = -6.0))
+            halamanKanal = (kanals.size - 1) / 6
+            simpanPengaturan(); tampilkan()
+            toast("Channel aplikasi ditambahkan. Ketuk Pilih aplikasi di kartunya.")
         })
-        wadah.addView(tombol(if (youtubePenuh) "Keluar Layar Penuh YouTube" else "Layar Penuh YouTube") {
-            youtubePenuh = !youtubePenuh; tampilkan()
-        })
-        wadah.addView(teks("Tampilan web YouTube di bawah hanya untuk melihat halaman; " +
-            "untuk bunyi yang melewati fader, putar dari daftar hasil di atas."))
-        val wv = dapatWebView()
-        (wv.parent as? ViewGroup)?.removeView(wv)
-        wv.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(if (youtubePenuh) 640 else 320))
-        wadah.addView(wv)
         return wadah
     }
 
-    private fun cariYoutube() {
-        ytStatus = "Mencari \"${queryYoutube}\"..."
-        tampilkan()
-        Thread {
-            try {
-                val hasil = YoutubeAudio.cari(queryYoutube)
-                handler.post {
-                    ytHasil = hasil
-                    ytStatus = "Ditemukan ${hasil.size} lagu. Ketuk satu untuk memutar " +
-                        "di dalam PLA Mixer."
-                    tampilkan()
-                }
-            } catch (e: Exception) {
-                handler.post {
-                    ytStatus = e.message ?: "Pencarian gagal."
-                    toast(ytStatus); tampilkan()
-                }
-            }
-        }.start()
-    }
-
-    private fun putarYoutube(h: YoutubeAudio.Hasil) {
-        ytJudul = h.judul
-        ytStatus = "Mengambil audio \"${h.judul}\" untuk diputar di dalam PLA Mixer..."
-        tampilkan()
-        Thread {
-            try {
-                val url = YoutubeAudio.urlAudio(h.videoId)
-                handler.post { mulaiPutarYoutube(url, h) }
-            } catch (e: Exception) {
-                handler.post {
-                    ytStatus = e.message ?: "Audio tidak bisa diambil."
-                    toast(ytStatus); tampilkan()
-                }
-            }
-        }.start()
-    }
-
-    private fun mulaiPutarYoutube(url: String, h: YoutubeAudio.Hasil) {
-        berhentiYoutube()
-        try {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                setDataSource(url)
-                setOnPreparedListener {
-                    it.start(); terapkanVolume(); terapkanEqYoutube()
-                    ytStatus = "Memutar di dalam PLA Mixer: ${h.judul}. " +
-                        "Fader channel YouTube mengendalikan bunyinya."
-                    tampilkan()
-                }
-                setOnCompletionListener {
-                    ytStatus = "Selesai: ${h.judul}"; ytLevelDb = -120.0; tampilkan()
-                }
-                setOnErrorListener { _, _, _ ->
-                    ytStatus = "Aliran audio YouTube gagal diputar. Coba lagu lain."
-                    toast(ytStatus); tampilkan(); true
-                }
-                prepareAsync()
-            }
-            ytPlayer = mp
-            // EQ 3-band sungguhan menempel ke sesi audio pemutar ini
-            try {
-                ytEq = Equalizer(0, mp.audioSessionId).apply { enabled = true }
-            } catch (e: Exception) { ytEq = null }
-            // Meter level sungguhan dari gelombang sesi ini
-            try {
-                ytVisualizer = Visualizer(mp.audioSessionId).apply {
-                    captureSize = Visualizer.getCaptureSizeRange()[0]
-                    setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
-                        override fun onWaveFormDataCapture(v: Visualizer?, wave: ByteArray?,
-                                                           rate: Int) {
-                            if (wave == null || wave.isEmpty()) return
-                            var jumlah = 0.0
-                            for (b in wave) {
-                                val x = (b.toInt() and 0xFF) - 128
-                                jumlah += x * x
-                            }
-                            val rms = sqrt(jumlah / wave.size) / 128.0
-                            ytLevelDb = MixerMath.linearKeDb(rms)
-                        }
-                        override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?,
-                                                      rate: Int) {}
-                    }, Visualizer.getMaxCaptureRate() / 2, true, false)
-                    enabled = true
-                }
-            } catch (e: Exception) { ytVisualizer = null }
-            terapkanVolume(); terapkanEqYoutube()
-        } catch (e: Exception) {
-            ytStatus = "Pemutar YouTube gagal: ${e.message}"
-            toast(ytStatus); tampilkan()
-        }
-    }
-
-    private fun berhentiYoutube() {
-        try { ytPlayer?.stop() } catch (e: Exception) {}
-        try { ytPlayer?.release() } catch (e: Exception) {}
-        try { ytEq?.release() } catch (e: Exception) {}
-        try { ytVisualizer?.release() } catch (e: Exception) {}
-        ytPlayer = null; ytEq = null; ytVisualizer = null; ytLevelDb = -120.0
-    }
-
-    /** EQ LOW/MID/HIGH ke sesi YouTube: slider FX Rack + fader channel LOW/MID/HIGH. */
-    private fun terapkanEqYoutube() {
-        val eq = ytEq ?: return
-        try {
-            val rentang = eq.bandLevelRange
-            val low = eqLow + (kanals.firstOrNull { it.nama == "LOW" }?.faderDb ?: 0.0)
-            val mid = eqMid + (kanals.firstOrNull { it.nama == "MID" }?.faderDb ?: 0.0)
-            val high = eqHigh + (kanals.firstOrNull { it.nama == "HIGH" }?.faderDb ?: 0.0)
-            for (band in 0 until eq.numberOfBands) {
-                val tengah = eq.getCenterFreq(band.toShort()) / 1000 // mHz -> Hz
-                val db = when {
-                    tengah <= 250 -> low
-                    tengah <= 4000 -> mid
-                    else -> high
-                }
-                eq.setBandLevel(band.toShort(),
-                    (db * 100).toInt().coerceIn(rentang[0].toInt(), rentang[1].toInt()).toShort())
-            }
-            eq.enabled = true
-        } catch (e: Exception) {}
-    }
-
-    /** Parameter channel From Application untuk mesin tangkap PCM. */
-    private fun paramTangkap(): TangkapAudio.Param {
-        val k = kanals.firstOrNull { it.input == "From Application..." }
+    /** Parameter channel aplikasi [paket] untuk mesin tangkap PCM. */
+    private fun paramTangkap(paket: String): TangkapAudio.Param {
+        val k = kanals.firstOrNull {
+            it.input == "From Application..." && it.appPkg == paket
+        } ?: kanals.firstOrNull { it.input == "From Application..." && paket.isBlank() }
             ?: return TangkapAudio.Param(0.0, 0.0, 0.0, 0.0, 0.0, false)
         var g = gainEfektif(k)
         if (k.fx.contains("Auto Ducker") && duckerDaya) g *= faktorDuckSekarang
+        // EQ channel aplikasi: fader LOW/MID/HIGH saja; slider EQ FX Rack
+        // adalah lapisan global, supaya tidak dobel dari kontrol yang sama.
         return TangkapAudio.Param(
             g * MixerMath.panKiri(k.pan) * 1.414,
             g * MixerMath.panKanan(k.pan) * 1.414,
-            eqLow + (kanals.firstOrNull { it.nama == "LOW" }?.faderDb ?: 0.0),
-            eqMid + (kanals.firstOrNull { it.nama == "MID" }?.faderDb ?: 0.0),
-            eqHigh + (kanals.firstOrNull { it.nama == "HIGH" }?.faderDb ?: 0.0),
+            kanalBand("LOW")?.faderDb ?: 0.0,
+            kanalBand("MID")?.faderDb ?: 0.0,
+            kanalBand("HIGH")?.faderDb ?: 0.0,
             deEzzerDaya || k.fx.contains("de-Ezzer"))
     }
 
-    private fun mintaIzinTangkap() {
+    private fun mintaIzinTangkap(paket: String) {
         if (!TangkapAudio.didukung()) {
             toast("Android di bawah 10 tidak menyediakan penangkapan audio aplikasi lain.")
             return
+        }
+        if (TangkapAudio.izinAktif) {
+            TangkapAudio.tambahChannel(this, paket)
+            toast("Menangkap channel aplikasi ini memakai izin yang sudah aktif.")
+            tampilkan(); return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED) {
@@ -723,6 +673,7 @@ class MainActivity : Activity() {
             return
         }
         try {
+            paketMintaIzin = paket
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             startActivityForResult(mpm.createScreenCaptureIntent(), 3001)
         } catch (e: Exception) {
@@ -730,29 +681,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun dapatWebView(): WebView {
-        if (webView == null) {
-            webView = WebView(this).apply {
-                contentDescription = "Panel YouTube"
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                webViewClient = WebViewClient()
-                webChromeClient = WebChromeClient()
-            }
-            muatYoutube(queryYoutube)
-        }
-        return webView!!
-    }
-
-    private fun muatYoutube(query: String) {
-        val q = URLEncoder.encode(query.ifBlank { "karaoke" }, "UTF-8")
-        dapatWebView().loadUrl("https://m.youtube.com/results?search_query=$q")
-    }
-
     private fun tampilMixer() {
         kepala("Mixer")
-        akar.addView(teks("GAIN, FX RACK, + Audio Track, Plugins ada di tiap kartu channel di bawah."))
+        akar.addView(bagianGlobal())
+        akar.addView(teks("GAIN, FX RACK, + Audio Track, Plugins ada di tiap kartu channel di bawah. " +
+            "Channel LOW, MID, HIGH, dan MASTER mengontrol bunyi global semua aplikasi; " +
+            "channel aplikasi mengontrol bunyi tangkapan aplikasinya sendiri."))
         val perHalaman = 6
         val maksHalaman = max(0, (kanals.size - 1) / perHalaman)
         halamanKanal = halamanKanal.coerceIn(0, maksHalaman)
@@ -778,11 +712,7 @@ class MainActivity : Activity() {
         })
         akar.addView(teks("Peringatan: nyalakan monitor mic hanya dengan headphone, " +
             "kalau lewat speaker bisa dengung."))
-        if (dockYoutube != "Dock R" || youtubePenuh) akar.addView(panelYoutube())
-        if (!youtubePenuh) {
-            for (i in awal until akhir) akar.addView(kartuKanal(i))
-        }
-        if (dockYoutube == "Dock R" && !youtubePenuh) akar.addView(panelYoutube())
+        for (i in awal until akhir) akar.addView(kartuKanal(i))
     }
 
     private fun kartuKanal(i: Int): LinearLayout {
@@ -796,6 +726,20 @@ class MainActivity : Activity() {
                 .apply { setMargins(0, dp(8), 0, dp(8)) }
         }
         kartu.addView(teks("${namaCh(i)} ${k.nama}", tebal = true))
+        when {
+            k.nama.equals("LOW", true) || k.nama.equals("MID", true) ||
+                k.nama.equals("HIGH", true) ->
+                kartu.addView(teks("Channel band global: fader, gain, pan, Mute, dan " +
+                    "Solo channel ini mengatur band ${k.nama} bunyi SEMUA aplikasi."))
+            k.nama.startsWith("MASTER") ->
+                kartu.addView(teks("Master global: fader, gain, pan, dan Mute channel " +
+                    "ini mengatur keseluruhan bunyi SEMUA aplikasi."))
+            k.input == "From Application..." ->
+                kartu.addView(teks("Channel per aplikasi: bunyi aplikasi terpilih " +
+                    "ditangkap lewat izin resmi dan melewati fader, gain, pan, " +
+                    "Mute, Solo, dan EQ channel ini, sementara aplikasinya tetap " +
+                    "berjalan di luar PLA Mixer."))
+        }
         kartu.addView(isian("Nama channel ${namaCh(i)}", k.nama, "Nama channel") {
             k.nama = it.ifBlank { k.nama }; tampilkan()
         })
@@ -804,33 +748,90 @@ class MainActivity : Activity() {
         })
         if (k.input == "From Application...") {
             kartu.addView(teks("Aplikasi terpilih: " +
-                if (k.appLabel.isBlank()) "belum dipilih (boleh kosong, semua aplikasi " +
-                "yang mengizinkan akan tertangkap)" else k.appLabel))
-            kartu.addView(tombol("Pilih aplikasi yang sedang berbunyi, ${namaCh(i)}") {
+                if (k.appLabel.isBlank()) "belum dipilih — ketuk Pilih aplikasi, " +
+                "daftar aplikasi terpasang akan muncul" else k.appLabel))
+            kartu.addView(tombol("Pilih aplikasi untuk channel ini, ${namaCh(i)}") {
                 pilihAplikasi(i)
             })
             kartu.addView(tombol("Pakai sebagai input (Use as input), ${namaCh(i)}") {
                 simpanPengaturan()
-                toast("Input ${namaCh(i)}: From Application. Ketuk Minta izin tangkap " +
-                    "untuk mulai menangkap lewat izin resmi Android.")
+                toast("Input ${namaCh(i)}: From Application " +
+                    k.appLabel.ifBlank { "(belum dipilih)" } +
+                    ". Ketuk Minta izin tangkap untuk mulai menangkap.")
             })
-            val statusView = teks("Status tangkap: " + TangkapAudio.statusJujur())
-            statusTangkapView = statusView
+            val statusView = teks("Status tangkap ${k.appLabel}: " +
+                TangkapAudio.statusJujur(k.appPkg, k.appLabel))
+            statusTangkapViews[i] = statusView
             kartu.addView(statusView)
-            kartu.addView(tombol("Minta izin tangkap dan mulai menangkap, ${namaCh(i)}") {
-                mintaIzinTangkap()
+            kartu.addView(tombol("Minta izin tangkap dan mulai menangkap " +
+                "${k.appLabel}, ${namaCh(i)}") {
+                mintaIzinTangkap(k.appPkg)
             })
-            kartu.addView(tombol("Berhenti menangkap, ${namaCh(i)}") {
-                TangkapAudio.berhenti(this); tampilkan()
-                toast("Penangkapan dihentikan.")
+            kartu.addView(tombol("Berhenti menangkap ${k.appLabel}, ${namaCh(i)}") {
+                TangkapAudio.berhentiChannel(this, k.appPkg); tampilkan()
+                toast("Penangkapan channel ${k.appLabel} dihentikan.")
             })
             kartu.addView(teks("Jujur soal penolakan sistem: aplikasi yang melarang " +
                 "penangkapan audionya tidak akan tertangkap — contohnya YouTube " +
                 "(audionya ditandai tidak boleh ditangkap), juga aplikasi film/musik " +
-                "berlisensi ketat umumnya menolak. Yang tertangkap adalah aplikasi " +
-                "yang mengizinkan, misalnya banyak pemutar musik dan game. Untuk " +
-                "YouTube, pakai panel YouTube di dalam PLA Mixer: audionya diputar " +
-                "aplikasi ini sendiri, jadi fader sungguhan bekerja."))
+                "berlisensi ketat umumnya menolak. Untuk aplikasi seperti itu, " +
+                "channel ini menyatakan terus terang bahwa audionya ditolak sistem; " +
+                "yang tetap bekerja adalah mixer global (LOW, MID, HIGH, MASTER) " +
+                "dan kontrol sesi medianya di bawah. Bunyi asli aplikasi sumber " +
+                "tetap terdengar dari aplikasinya; tangkapan diputar ulang lewat " +
+                "channel ini, jadi bila terdengar dobel kecilkan volume di " +
+                "aplikasi sumbernya."))
+            // Kontrol sesi media aplikasi ini (sejauh Android mengizinkan)
+            kartu.addView(teks("Kontrol sesi media ${k.appLabel}", tebal = true))
+            kartu.addView(teks(SesiMedia.statusJujur(this, k.appPkg, k.appLabel)))
+            if (!SesiMedia.aksesDiberikan(this)) {
+                kartu.addView(tombol("Beri akses notifikasi untuk kontrol sesi media") {
+                    SesiMedia.bukaPengaturanAkses(this)
+                    toast("Nyalakan PLA Mixer di daftar akses notifikasi, lalu kembali.")
+                })
+            }
+            kartu.addView(tombol("Putar ${k.appLabel} (sesi media)") {
+                val c = SesiMedia.pengendali(this, k.appPkg)
+                if (c == null) toast("Sesi media ${k.appLabel} tidak ditemukan.")
+                else try { c.transportControls.play() } catch (e: Exception) {
+                    toast("Perintah putar ditolak: ${e.message}")
+                }
+            })
+            kartu.addView(tombol("Jeda ${k.appLabel} (sesi media)") {
+                val c = SesiMedia.pengendali(this, k.appPkg)
+                if (c == null) toast("Sesi media ${k.appLabel} tidak ditemukan.")
+                else try { c.transportControls.pause() } catch (e: Exception) {
+                    toast("Perintah jeda ditolak: ${e.message}")
+                }
+            })
+            kartu.addView(tombol("Berikutnya ${k.appLabel} (sesi media)") {
+                val c = SesiMedia.pengendali(this, k.appPkg)
+                if (c == null) toast("Sesi media ${k.appLabel} tidak ditemukan.")
+                else try { c.transportControls.skipToNext() } catch (e: Exception) {
+                    toast("Perintah berikutnya ditolak: ${e.message}")
+                }
+            })
+            kartu.addView(tombol("Sebelumnya ${k.appLabel} (sesi media)") {
+                val c = SesiMedia.pengendali(this, k.appPkg)
+                if (c == null) toast("Sesi media ${k.appLabel} tidak ditemukan.")
+                else try { c.transportControls.skipToPrevious() } catch (e: Exception) {
+                    toast("Perintah sebelumnya ditolak: ${e.message}")
+                }
+            })
+            kartu.addView(tombol("Volume ${k.appLabel} naik (sesi media)") {
+                val c = SesiMedia.pengendali(this, k.appPkg)
+                if (c == null) toast("Sesi media ${k.appLabel} tidak ditemukan.")
+                else try {
+                    c.adjustVolume(android.media.AudioManager.ADJUST_RAISE, 0)
+                } catch (e: Exception) { toast("Volume ditolak: ${e.message}") }
+            })
+            kartu.addView(tombol("Volume ${k.appLabel} turun (sesi media)") {
+                val c = SesiMedia.pengendali(this, k.appPkg)
+                if (c == null) toast("Sesi media ${k.appLabel} tidak ditemukan.")
+                else try {
+                    c.adjustVolume(android.media.AudioManager.ADJUST_LOWER, 0)
+                } catch (e: Exception) { toast("Volume ditolak: ${e.message}") }
+            })
         }
         kartu.addView(pilihan("OUT, output ${namaCh(i)} ${k.nama}", PILIHAN_OUTPUT, k.output) {
             k.output = it; terapkanVolume()
@@ -840,7 +841,7 @@ class MainActivity : Activity() {
             k.gainDb = it; terapkanVolume()
         })
         kartu.addView(penggeserFader("Fader volume ${namaCh(i)} ${k.nama}", k.faderDb) {
-            k.faderDb = it; terapkanVolume(); terapkanEqYoutube()
+            k.faderDb = it; terapkanVolume()
         })
         kartu.addView(penggeser("Pan kiri kanan ${namaCh(i)} ${k.nama}", -50.0, 50.0,
             k.pan.toDouble(), "") { k.pan = it.toInt(); terapkanVolume() })
@@ -890,6 +891,10 @@ class MainActivity : Activity() {
             .setItems(daftar.map { it.first }.toTypedArray()) { _, pos ->
                 kanals[i].appLabel = daftar[pos].first
                 kanals[i].appPkg = daftar[pos].second
+                if (kanals[i].nama.startsWith("Aplikasi ") ||
+                    kanals[i].nama.startsWith("Channel ")) {
+                    kanals[i].nama = daftar[pos].first
+                }
                 simpanPengaturan(); tampilkan()
             }
             .setNegativeButton("Cancel", null)
@@ -960,9 +965,9 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 3001) {
             if (resultCode == RESULT_OK && data != null) {
-                TangkapAudio.mulai(this, resultCode, data)
-                toast("Izin tangkap diberikan. Putar audio di aplikasi lain, " +
-                    "bunyinya masuk channel From Application dan melewati fader.")
+                TangkapAudio.mulai(this, resultCode, data, paketMintaIzin)
+                toast("Izin tangkap diberikan. Putar audio di aplikasi itu, " +
+                    "bunyinya masuk channel-nya dan melewati fader channel itu.")
             } else {
                 toast("Izin tangkap ditolak, audio aplikasi lain tidak ditangkap.")
             }
@@ -1025,9 +1030,10 @@ class MainActivity : Activity() {
         }
 
         akar.addView(teks("Auto Ducker", besar = true))
-        akar.addView(teks("Saat channel pemicu (mic) berbunyi melewati threshold, channel musik " +
-            "otomatis dipelankan seperti penyiar radio. Pasang Auto Ducker di channel musik " +
-            "lewat + Add FX, lalu atur di sini. Monitor mic harus menyala supaya mic terdeteksi."))
+        akar.addView(teks("Saat channel pemicu (mic) berbunyi melewati threshold, bunyi " +
+            "global semua aplikasi otomatis dipelankan seperti penyiar radio, dan " +
+            "channel yang dipasangi Auto Ducker ikut dipelankan. Monitor mic harus " +
+            "menyala supaya mic terdeteksi."))
         // Nilai sementara sampai Apply ditekan (Cancel mengembalikan)
         var tDaya = duckerDaya; var tPemicu = duckerPemicu
         var tThreshold = duckerThreshold; var tDepth = duckerDepth
@@ -1068,15 +1074,27 @@ class MainActivity : Activity() {
                 "gain reduction -${formatAngka(duckerDepth)} dB.")
         })
 
-        akar.addView(teks("EQ 3-Band", besar = true))
-        akar.addView(teks("LOW, MID, HIGH untuk mic dan master. Fader channel LOW/MID/HIGH " +
-            "di Mixer juga ikut mengatur band-nya."))
-        akar.addView(penggeser("EQ LOW", -24.0, 24.0, eqLow, "dB") { eqLow = it; terapkanEqYoutube() })
-        akar.addView(penggeser("EQ MID", -24.0, 24.0, eqMid, "dB") { eqMid = it; terapkanEqYoutube() })
-        akar.addView(penggeser("EQ HIGH", -24.0, 24.0, eqHigh, "dB") { eqHigh = it; terapkanEqYoutube() })
+        akar.addView(teks("EQ 3-Band Global", besar = true))
+        akar.addView(teks("LOW, MID, HIGH global untuk bunyi semua aplikasi. " +
+            "Fader channel LOW, MID, HIGH di Mixer bertumpuk dengan penggeser ini."))
+        akar.addView(penggeser("EQ LOW global", -24.0, 24.0, eqLow, "dB") {
+            eqLow = it; terapkanGlobal()
+        })
+        akar.addView(penggeser("EQ MID global", -24.0, 24.0, eqMid, "dB") {
+            eqMid = it; terapkanGlobal()
+        })
+        akar.addView(penggeser("EQ HIGH global", -24.0, 24.0, eqHigh, "dB") {
+            eqHigh = it; terapkanGlobal()
+        })
+        akar.addView(penggeser("Bass Boost global", 0.0, 1000.0,
+            bassBoostGlobal.toDouble(), "") {
+            bassBoostGlobal = it.toInt().coerceIn(0, 1000); terapkanGlobal()
+        })
 
         akar.addView(teks("de-Ezzer", besar = true))
-        akar.addView(teks("Mengurangi desis S yang terlalu tajam pada mic."))
+        akar.addView(teks("Mengurangi desis S yang terlalu tajam pada mic dan " +
+            "channel tangkapan aplikasi. Untuk bunyi global aplikasi lain, " +
+            "de-Ezzer tidak tersedia — turunkan EQ HIGH global bila desis tajam."))
         akar.addView(saklar("Daya de-Ezzer", deEzzerDaya) { deEzzerDaya = it })
     }
 
@@ -1132,6 +1150,7 @@ class MainActivity : Activity() {
             put("duckRelease", duckerRelease)
             put("eqLow", eqLow); put("eqMid", eqMid); put("eqHigh", eqHigh)
             put("deEzzer", deEzzerDaya)
+            put("globalAktif", globalAktif); put("bassBoostGlobal", bassBoostGlobal)
         }.toString()
     }
 
@@ -1151,6 +1170,10 @@ class MainActivity : Activity() {
             eqLow = o.optDouble("eqLow", 0.0); eqMid = o.optDouble("eqMid", 0.0)
             eqHigh = o.optDouble("eqHigh", 0.0)
             deEzzerDaya = o.optBoolean("deEzzer", false)
+            globalAktif = o.optBoolean("globalAktif", globalAktif)
+            bassBoostGlobal = o.optInt("bassBoostGlobal", bassBoostGlobal)
+            kanals.removeAll { it.input == "YouTube" }
+            kanals.forEach { if (it.input !in PILIHAN_INPUT) it.input = "None" }
             halamanKanal = 0
             terapkanVolume()
         } catch (e: Exception) { toast("Scene tidak bisa dimuat.") }
@@ -1216,9 +1239,18 @@ class MainActivity : Activity() {
         kanals.firstOrNull { it.input == input }
             ?: kanals.firstOrNull { it.nama.equals(namaCadangan, true) }
 
+    private fun kanalBandGlobal(k: Kanal): Boolean =
+        k.nama.equals("LOW", true) || k.nama.equals("MID", true) ||
+            k.nama.equals("HIGH", true)
+
     private fun gainEfektif(k: Kanal): Double {
-        if (k.output == "None" && !k.nama.startsWith("MASTER")) return 0.0
-        val adaSolo = kanals.any { it.solo }
+        if (k.output == "None" && !k.nama.startsWith("MASTER") &&
+            !kanalBandGlobal(k)) return 0.0
+        // Solo kelompok band adalah solo global; ia tidak membisukan
+        // channel internal/tangkapan. Solo channel internal membisukan
+        // channel internal lain seperti mixer biasa.
+        val adaSolo = kanals.any { it.solo && !kanalBandGlobal(it) &&
+            !it.nama.startsWith("MASTER") }
         if (k.mute) return 0.0
         if (adaSolo && !k.solo && !k.nama.startsWith("MASTER")) return 0.0
         var g = MixerMath.dbKeLinear(k.gainDb + k.faderDb)
@@ -1251,17 +1283,9 @@ class MainActivity : Activity() {
                     (g * MixerMath.panKanan(k.pan) * 1.414).toFloat().coerceIn(0f, 1f))
             } catch (e: Exception) {}
         }
-        // YouTube diputar di dalam aplikasi: fader/gain/pan/Mute/Solo/master/
-        // Auto Ducker diterapkan ke aliran audio aplikasi sendiri.
-        kanalUntuk("YouTube", "YouTube")?.let { k ->
-            var g = min(1.0, gainEfektif(k))
-            if (k.fx.contains("Auto Ducker") && duckerDaya) g *= faktorDuckSekarang
-            try {
-                ytPlayer?.setVolume(
-                    (g * MixerMath.panKiri(k.pan) * 1.414).toFloat().coerceIn(0f, 1f),
-                    (g * MixerMath.panKanan(k.pan) * 1.414).toFloat().coerceIn(0f, 1f))
-            } catch (e: Exception) {}
-        }
+        // Lapisan global: fader LOW/MID/HIGH/MASTER, gain, pan global,
+        // Mute/Solo band, Bass Boost, Auto Ducker -> bunyi semua aplikasi.
+        terapkanGlobal()
     }
 
     private fun perbaruiMeterDanDucker() {
@@ -1302,17 +1326,21 @@ class MainActivity : Activity() {
                 k.input == "SoundPad" ->
                     if (try { padPlayer?.isPlaying == true } catch (e: Exception) { false })
                         -15.0 + k.faderDb else -120.0
-                k.input == "YouTube" ->
-                    if (try { ytPlayer?.isPlaying == true } catch (e: Exception) { false })
-                        max(-120.0, ytLevelDb + k.faderDb) else -120.0
-                k.input == "From Application..." ->
-                    if (TangkapAudio.berjalan)
-                        max(-120.0, TangkapAudio.levelDb + k.faderDb) else -120.0
+                k.input == "From Application..." -> {
+                    val keadaan = TangkapAudio.keadaanUntuk(k.appPkg)
+                    if (keadaan.berjalan)
+                        max(-120.0, keadaan.levelDb + k.faderDb) else -120.0
+                }
                 else -> -120.0
             }
             view.text = "Meter level ${namaCh(i)} ${k.nama}: ${formatAngka(level)} dB"
         }
-        statusTangkapView?.text = "Status tangkap: " + TangkapAudio.statusJujur()
+        statusTangkapViews.forEach { (i, view) ->
+            val k = kanals.getOrNull(i)
+            if (k != null) view.text = "Status tangkap ${k.appLabel}: " +
+                TangkapAudio.statusJujur(k.appPkg, k.appLabel)
+        }
+        statusGlobalView?.text = teksStatusGlobal()
         try {
             val p = player
             if (p != null && posisiPlayerView != null) {
@@ -1395,12 +1423,12 @@ class MainActivity : Activity() {
                 val kMic = kanalUntuk("Mic HP", "Mic")
                 val g = if (kMic != null) gainEfektif(kMic) else 0.0
                 val pan = kMic?.pan ?: 0
-                val gLow = MixerMath.dbKeLinear(eqLow +
-                    (kanals.firstOrNull { it.nama == "LOW" }?.faderDb ?: 0.0))
-                val gMid = MixerMath.dbKeLinear(eqMid +
-                    (kanals.firstOrNull { it.nama == "MID" }?.faderDb ?: 0.0))
-                val gHighAwal = MixerMath.dbKeLinear(eqHigh +
-                    (kanals.firstOrNull { it.nama == "HIGH" }?.faderDb ?: 0.0))
+                val gLow = MixerMath.dbKeLinear(
+                    kanals.firstOrNull { it.nama == "LOW" }?.faderDb ?: 0.0)
+                val gMid = MixerMath.dbKeLinear(
+                    kanals.firstOrNull { it.nama == "MID" }?.faderDb ?: 0.0)
+                val gHighAwal = MixerMath.dbKeLinear(
+                    kanals.firstOrNull { it.nama == "HIGH" }?.faderDb ?: 0.0)
                 // EQ 3-band selalu aktif di jalur mic (LOW/MID/HIGH + slider FX Rack)
                 val pakaiEq = true
                 val pakaiDeEzzer = deEzzerDaya &&
@@ -1433,40 +1461,4 @@ class MainActivity : Activity() {
             record.release(); track.release()
         }
     }
-}
-
-/** Panel YouTube Float: jendela terpisah seperti Float di video. */
-class FloatActivity : Activity() {
-    private var webView: WebView? = null
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        val akar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 24, 24, 24)
-        }
-        akar.addView(TextView(this).apply {
-            text = "Panel YouTube Melayang (Float)"; textSize = 20f
-        })
-        akar.addView(Button(this).apply {
-            text = "Tutup panel melayang"
-            contentDescription = "Tutup panel melayang"
-            setOnClickListener { finish() }
-        })
-        val query = intent.getStringExtra("query") ?: "karaoke"
-        webView = WebView(this).apply {
-            contentDescription = "Panel YouTube melayang"
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            webViewClient = WebViewClient()
-            webChromeClient = WebChromeClient()
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            val q = URLEncoder.encode(query.ifBlank { "karaoke" }, "UTF-8")
-            loadUrl("https://m.youtube.com/results?search_query=$q")
-        }
-        akar.addView(webView)
-        setContentView(akar)
-    }
-    override fun onDestroy() { webView?.destroy(); super.onDestroy() }
 }

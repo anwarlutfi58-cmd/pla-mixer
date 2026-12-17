@@ -79,8 +79,10 @@ jobs:
             # Bukti label kontrol benar-benar ada di dalam APK terbit
             unzip -p "$APK" 'classes*.dex' | strings > "$RUNNER_TEMP/teks-dex.txt" 
             for label in "PLA Mixer" "FX Rack" "Audio I/O" "+ Audio Track" \
-                         "From Application" "Auto Ducker" "Dock L" "SoundPad" \
-                         "Scenes" "Routing" "de-Ezzer" "Putar di dalam PLA Mixer" \
+                         "From Application" "Auto Ducker" "SoundPad" \
+                         "Scenes" "Routing" "de-Ezzer" "Mixer Global" \
+                         "Segarkan equalizer" "semua aplikasi" "Bass Boost global" \
+                         "Channel Aplikasi" "Kontrol sesi media" \
                          "Minta izin tangkap" "Status tangkap" "melarang penangkapan"; do
               if ! grep -qF "$label" "$RUNNER_TEMP/teks-dex.txt"; then
                 echo "Label kontrol hilang dari APK: $label" >&2

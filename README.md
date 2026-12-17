@@ -1,48 +1,56 @@
 # PLA Mixer
 
-Mixer digital Android untuk Lutfi Anwar, terinspirasi tutorial
-"Fitur Baru! Setel Youtube di Mixer Digital ArSonMix" dari channel
-SonKuPik (Mas Ari): https://youtu.be/cQmeTpnAkmo
+Mixer dan equalizer GLOBAL Android untuk Lutfi Anwar, terinspirasi
+tutorial "Fitur Baru! Setel Youtube di Mixer Digital ArSonMix" dari
+channel SonKuPik (Mas Ari): https://youtu.be/cQmeTpnAkmo — lalu
+diarahkan Lutfi (17 Des 2026): YouTube TIDAK ditanam di dalam aplikasi.
+PLA Mixer menjadi global seperti equalizer pla-Manager, PLUS channel
+per aplikasi.
 
-Kontrol mengikuti video, dirapikan vertikal satu baris satu kontrol
-dengan label TalkBack Bahasa Indonesia:
+## Lapisan global (semua aplikasi)
 
-- Menu: Mixer, Player, FX Rack, Routing, Scenes, Audio I/O
-- Channel tidak terbatas, halaman channel `< CH 01-06 >`, + Audio Track
-- Channel bawaan: Mic, Stereo Input, YouTube, LOW, MID, HIGH,
-  Sound FX, MASTER MAIN
-- Tiap channel: nama, IN (None, Mic HP, Stereo Input, Music Player,
-  YouTube, SoundPad, Browser Audio, From Application...), OUT, EXT,
-  GAIN, fader dB, pan, Mute, Solo, meter level, FX RACK + Add FX
-- Panel YouTube di dalam mixer: pencarian karaoke, Dock L, Dock R,
-  Float (jendela terpisah), Layar Penuh
-- Music Player dan SoundPad sungguhan lewat fader channelnya
-- Mic sungguhan: gain/fader/pan/EQ 3-band/de-Ezzer ke master
-- Auto Ducker preset Radio (depth 12, attack 16 ms, hold 220 ms,
-  release 480 ms, gain reduction -12,0 dB, threshold -34 dB,
-  Stereo Link Post Fader, Edit source CH01-CH06, Cancel/Apply)
-- Routing IN menuju OUT, Scenes simpan/muat/hapus, Audio I/O
-  perangkat terdeteksi + sample rate + buffer
-- Semua pengaturan tersimpan
+Mekanisme yang sama dengan GlobalFxEngine pla-Manager: DynamicsProcessing
+32 pita ISO per kanal kiri/kanan + Limiter (API 28+; cadangan Equalizer
+bawaan + BassBoost), ditempel ke sesi campuran global (0) dan ke sesi
+aplikasi lain yang mulai memutar (siaran
+ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION), dijalankan layanan latar
+depan dengan notifikasi dan tombol matikan.
 
-## YouTube di dalam aplikasi + tangkap aplikasi lain
+- Saklar Mixer Global + tombol Segarkan (kembalikan semua band ke normal,
+  seperti equalizer pla-Manager)
+- Fader/gain/pan/Mute/Solo channel LOW, MID, HIGH, MASTER = kontrol
+  global sungguhan; EQ LOW/MID/HIGH dan Bass Boost global di FX Rack
+- Auto Ducker memelankan bunyi global saat mic memicu
+- Pan global lewat gain pita per kanal; sisi yang ditinggalkan paling
+  dalam -24 dB (batas alat, dinyatakan di aplikasi)
 
-Panel YouTube mencari lagu/karaoke (InnerTube, cadangan Invidious — pola
-PLA Player) dan memutar aliran audionya DI DALAM PLA Mixer sendiri, bukan
-membuka aplikasi YouTube. Karena itu fader/gain/pan/Mute/Solo/EQ 3-band/
-FX/Auto Ducker channel YouTube sungguhan bekerja pada bunyinya (terbukti
-uji terukur di tests/logika_test.py: fader -6 ke -18 dB menurunkan
-keluaran persis 12,0 dB).
+## Channel per aplikasi
 
-"From Application..." menangkap audio aplikasi lain lewat izin resmi
-Android (MediaProjection + AudioPlaybackCapture, Android 10+): PCM masuk
-channel dan diolah gain/fader/pan/EQ/de-Ezzer/Auto Ducker. Aplikasi yang
-melarang penangkapan (allowAudioPlaybackCapture=false, contohnya
-YouTube) tidak akan tertangkap — status senyapnya dinyatakan terus
-terang di kartu channel, bukan ditutupi tombol palsu.
+"+ Channel Aplikasi (From Application)": pengguna memilih aplikasi dari
+daftar terpasang. Bunyinya ditangkap lewat izin resmi Android
+(MediaProjection + AudioPlaybackCapture per uid aplikasi, Android 10+),
+diputar ulang melewati gain, fader, pan, Mute, Solo, EQ, de-Ezzer, dan
+Auto Ducker channel itu, sementara aplikasinya tetap berjalan di luar.
+Kontrol sesi media (putar/jeda/berikutnya/sebelumnya/volume) tersedia
+sejauh Android mengizinkan, dengan akses notifikasi dari pengguna;
+layanan pendengarnya tidak membaca isi notifikasi.
+
+Batas jujur: aplikasi yang melarang penangkapan (allowAudioPlaybackCapture
+=false, contohnya YouTube) tidak tertangkap; channel-nya menyatakan terus
+terang audionya ditolak sistem, dan yang tetap bekerja adalah lapisan
+global + kontrol sesi medianya. Fader/pan/Mute/Solo terpisah per aplikasi
+tanpa tangkapan tidak diizinkan Android — tidak ada tombol palsu.
+
+Kontrol lain mengikuti video, dirapikan vertikal satu baris satu kontrol
+dengan label TalkBack Bahasa Indonesia: menu Mixer, Player, FX Rack,
+Routing, Scenes, Audio I/O; channel tidak terbatas; Music Player,
+SoundPad, dan mic sungguhan; Auto Ducker preset Radio; semua pengaturan
+tersimpan. Bukti terukur di tests/logika_test.py (cermin hitungan persis
+kode: respons global per kontrol + DSP PCM tangkapan).
 
 ## Build
 
 Hanya di GitHub Actions (`.github/workflows/bangun-apk.yml`), dua
 varian dalam satu Release: `PLA-Mixer-64bit` (arm64-v8a) dan
 `PLA-Mixer-32bit` (armeabi-v7a), ditandatangani kunci PLA bersama.
+Belum masuk PLA Store — Lutfi mengunduh dan menguji dulu.

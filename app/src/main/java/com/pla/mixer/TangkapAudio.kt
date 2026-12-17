@@ -16,20 +16,30 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * Penangkapan audio aplikasi lain lewat izin RESMI Android:
- * MediaProjection (dialog persetujuan pengguna) + AudioPlaybackCapture
- * (Android 10/API 29 ke atas). Audio yang tertangkap masuk channel
- * "From Application..." dan melewati gain, fader, pan, EQ 3-band,
- * de-Ezzer, dan Auto Ducker sungguhan (diolah PCM di aplikasi ini).
+ * Channel PER APLIKASI lewat penangkapan audio izin RESMI Android:
+ * MediaProjection (dialog persetujuan pengguna, sekali untuk semua
+ * channel) + AudioPlaybackCapture (Android 10/API 29 ke atas), satu
+ * aliran tangkapan per aplikasi yang dipilih pengguna (disaring per
+ * uid aplikasi itu). Bunyi tangkapan diputar ulang melewati channel
+ * aplikasi tersebut — gain, fader, pan, Mute, Solo, EQ LOW/MID/HIGH,
+ * de-Ezzer, dan Auto Ducker channel itu sungguhan bekerja pada PCM-nya,
+ * sementara aplikasinya tetap berjalan di luar PLA Mixer.
  *
  * Batas jujur Android: aplikasi sumber boleh melarang penangkapan
- * (allowAudioPlaybackCapture=false) — contohnya YouTube. Audio aplikasi
- * seperti itu TIDAK akan tertangkap; yang masuk hanya senyap. Keadaan
- * itu dinyatakan terus terang di layar, bukan ditutupi tombol palsu.
+ * (allowAudioPlaybackCapture=false) — contohnya YouTube. Bunyi aplikasi
+ * seperti itu TIDAK tertangkap; yang masuk hanya senyap, dan keadaan
+ * itu dinyatakan terus terang DI CHANNEL aplikasi itu. Untuk aplikasi
+ * seperti itu yang tetap bekerja adalah lapisan mixer global dan
+ * kontrol sesi medianya, bukan fader channel tangkapannya.
+ *
+ * Catatan jujur lain: bunyi asli aplikasi sumber tetap terdengar dari
+ * aplikasinya sendiri; tangkapan diputar ulang lewat channel, jadi
+ * bila terdengar dobel, kecilkan volume di aplikasi sumbernya.
  */
 object TangkapAudio {
 
@@ -39,92 +49,154 @@ object TangkapAudio {
         val deEzzer: Boolean
     )
 
-    /** Diisi MainActivity: parameter channel From Application saat ini. */
-    @Volatile var penyedia: (() -> Param)? = null
-    @Volatile var berjalan = false
-    @Volatile var levelDb = -120.0
-    @Volatile var status = "Penangkapan belum dimulai."
-    @Volatile var sinyalTerakhirMs = 0L
-    @Volatile var mulaiMs = 0L
+    class Keadaan {
+        @Volatile var berjalan = false
+        @Volatile var levelDb = -120.0
+        @Volatile var status = "Penangkapan channel ini belum dimulai."
+        @Volatile var sinyalTerakhirMs = 0L
+        @Volatile var mulaiMs = 0L
+    }
+
+    /** Diisi MainActivity: parameter channel aplikasi [paket] saat ini. */
+    @Volatile var penyedia: ((paket: String) -> Param)? = null
+    @Volatile var izinAktif = false
+    val keadaan = ConcurrentHashMap<String, Keadaan>()
 
     fun didukung(): Boolean = Build.VERSION.SDK_INT >= 29
 
-    /** Teks status jujur untuk layar, termasuk dugaan penolakan sistem. */
-    fun statusJujur(): String {
+    fun keadaanUntuk(paket: String): Keadaan =
+        keadaan.getOrPut(paket) { Keadaan() }
+
+    /** Teks status jujur per channel aplikasi, termasuk penolakan sistem. */
+    fun statusJujur(paket: String, namaAplikasi: String): String {
         if (!didukung()) return "HP ini Android di bawah 10: penangkapan audio " +
-            "aplikasi lain tidak disediakan Android."
-        if (!berjalan) return status
+            "aplikasi lain tidak disediakan Android. Yang bekerja hanya mixer global."
+        val k = keadaanUntuk(paket)
+        if (!k.berjalan) return k.status
         val sekarang = System.currentTimeMillis()
-        val senyapDetik = (sekarang - max(sinyalTerakhirMs, mulaiMs)) / 1000
-        return if (sinyalTerakhirMs > 0 && sekarang - sinyalTerakhirMs < 3000) {
-            "Menangkap: audio aplikasi lain masuk channel dan melewati fader. " +
-            "Level ${String.format(java.util.Locale("id", "ID"), "%.1f", levelDb)} dB."
+        val senyapDetik = (sekarang - max(k.sinyalTerakhirMs, k.mulaiMs)) / 1000
+        val nama = namaAplikasi.ifBlank { "aplikasi ini" }
+        return if (k.sinyalTerakhirMs > 0 && sekarang - k.sinyalTerakhirMs < 3000) {
+            "Menangkap $nama: bunyinya masuk channel ini dan melewati " +
+            "fader, gain, pan, Mute, Solo, dan EQ channel ini. Level " +
+            "${String.format(java.util.Locale("id", "ID"), "%.1f", k.levelDb)} dB."
         } else if (senyapDetik >= 6) {
-            "Izin tangkap aktif, tetapi sudah $senyapDetik detik tidak ada audio " +
-            "tertangkap. Kemungkinan: aplikasi sumber belum berbunyi, atau aplikasi " +
-            "itu melarang penangkapan (contohnya YouTube — audionya memang ditandai " +
-            "tidak boleh ditangkap). Untuk YouTube pakai panel YouTube di dalam " +
-            "PLA Mixer, audionya diputar aplikasi ini sendiri sehingga fader bekerja."
+            "Izin tangkap aktif, tetapi sudah $senyapDetik detik tidak ada bunyi " +
+            "$nama tertangkap. Kemungkinan: $nama belum berbunyi, atau $nama " +
+            "melarang penangkapan audionya (contohnya YouTube — audionya memang " +
+            "ditandai tidak boleh ditangkap, jadi fader channel ini tidak bisa " +
+            "bekerja pada bunyi yang tidak tertangkap). Yang tetap bekerja untuk " +
+            "$nama adalah mixer global (LOW, MID, HIGH, MASTER) dan kontrol " +
+            "sesi medianya di bawah."
         } else {
-            "Menangkap: menunggu audio aplikasi lain berbunyi..."
+            "Menangkap $nama: menunggu aplikasinya berbunyi..."
         }
     }
 
-    fun mulai(ctx: Context, resultCode: Int, data: Intent) {
+    /** Mulai dengan izin baru: [paket] aplikasi channel yang meminta. */
+    fun mulai(ctx: Context, resultCode: Int, data: Intent, paket: String) {
         val intent = Intent(ctx, LayananTangkap::class.java).apply {
             putExtra("resultCode", resultCode)
             putExtra("data", data)
+            putExtra("paket", paket)
         }
         if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent)
         else ctx.startService(intent)
     }
 
-    fun berhenti(ctx: Context) {
-        berjalan = false
-        status = "Penangkapan dihentikan."
-        levelDb = -120.0
-        try { ctx.stopService(Intent(ctx, LayananTangkap::class.java)) } catch (e: Exception) { }
+    /** Tambah channel aplikasi lain memakai izin tangkap yang sudah aktif. */
+    fun tambahChannel(ctx: Context, paket: String) {
+        val intent = Intent(ctx, LayananTangkap::class.java).apply {
+            putExtra("paket", paket)
+        }
+        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent)
+        else ctx.startService(intent)
+    }
+
+    fun berhentiChannel(ctx: Context, paket: String) {
+        keadaanUntuk(paket).apply {
+            berjalan = false
+            status = "Penangkapan channel ini dihentikan."
+            levelDb = -120.0
+        }
+        val intent = Intent(ctx, LayananTangkap::class.java).apply {
+            putExtra("berhentiPaket", paket)
+        }
+        try { ctx.startService(intent) } catch (e: Exception) { }
+    }
+
+    fun berhentiSemua(ctx: Context) {
+        keadaan.values.forEach {
+            it.berjalan = false
+            it.status = "Penangkapan dihentikan."
+            it.levelDb = -120.0
+        }
+        izinAktif = false
+        try { ctx.stopService(Intent(ctx, LayananTangkap::class.java)) }
+        catch (e: Exception) { }
     }
 }
 
 class LayananTangkap : Service() {
     private var projection: MediaProjection? = null
-    @Volatile private var jalan = false
-    private var thread: Thread? = null
+    private val aliranJalan = ConcurrentHashMap<String, Boolean>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         buatNotifikasi()
-        val resultCode = intent?.getIntExtra("resultCode", 0) ?: 0
-        @Suppress("DEPRECATION")
-        val data: Intent? = intent?.getParcelableExtra("data")
-        if (data == null || Build.VERSION.SDK_INT < 29) {
-            TangkapAudio.status = "Penangkapan gagal: izin tangkap tidak lengkap."
-            stopSelf(); return START_NOT_STICKY
+        val berhentiPaket = intent?.getStringExtra("berhentiPaket")
+        if (berhentiPaket != null) {
+            aliranJalan[berhentiPaket] = false
+            if (aliranJalan.values.none { it }) {
+                TangkapAudio.izinAktif = false
+                try { projection?.stop() } catch (e: Exception) { }
+                stopSelf()
+            }
+            return START_NOT_STICKY
         }
-        try {
-            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val proj = mpm.getMediaProjection(resultCode, data)
-            projection = proj
-            proj.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    jalan = false
-                    TangkapAudio.berjalan = false
-                    TangkapAudio.status = "Izin tangkap dicabut sistem/pengguna."
-                    stopSelf()
-                }
-            }, null)
-            jalan = true
-            TangkapAudio.berjalan = true
-            TangkapAudio.mulaiMs = System.currentTimeMillis()
-            TangkapAudio.sinyalTerakhirMs = 0L
-            TangkapAudio.status = "Menangkap audio aplikasi lain."
-            thread = Thread { jalankanTangkap(proj) }.apply { start() }
-        } catch (e: Exception) {
-            TangkapAudio.berjalan = false
-            TangkapAudio.status = "Penangkapan gagal dimulai: ${e.message}"
-            stopSelf()
+        val paket = intent?.getStringExtra("paket") ?: ""
+        if (projection == null) {
+            val resultCode = intent?.getIntExtra("resultCode", 0) ?: 0
+            @Suppress("DEPRECATION")
+            val data: Intent? = intent?.getParcelableExtra("data")
+            if (data == null || Build.VERSION.SDK_INT < 29) {
+                TangkapAudio.keadaanUntuk(paket).status =
+                    "Penangkapan gagal: izin tangkap tidak lengkap."
+                stopSelf(); return START_NOT_STICKY
+            }
+            try {
+                val mpm = getSystemService(MEDIA_PROJECTION_SERVICE)
+                    as MediaProjectionManager
+                val proj = mpm.getMediaProjection(resultCode, data)
+                projection = proj
+                TangkapAudio.izinAktif = true
+                proj.registerCallback(object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        aliranJalan.keys.forEach { aliranJalan[it] = false }
+                        TangkapAudio.izinAktif = false
+                        TangkapAudio.keadaan.values.forEach {
+                            it.berjalan = false
+                            it.status = "Izin tangkap dicabut sistem/pengguna."
+                        }
+                        stopSelf()
+                    }
+                }, null)
+            } catch (e: Exception) {
+                TangkapAudio.keadaanUntuk(paket).status =
+                    "Penangkapan gagal dimulai: ${e.message}"
+                stopSelf(); return START_NOT_STICKY
+            }
+        }
+        val proj = projection
+        if (proj != null && aliranJalan[paket] != true) {
+            aliranJalan[paket] = true
+            val k = TangkapAudio.keadaanUntuk(paket)
+            k.berjalan = true
+            k.mulaiMs = System.currentTimeMillis()
+            k.sinyalTerakhirMs = 0L
+            k.status = "Menangkap audio aplikasi ini."
+            Thread { jalankanAliran(proj, paket) }.start()
         }
         return START_NOT_STICKY
     }
@@ -136,9 +208,14 @@ class LayananTangkap : Service() {
                 "tangkap", "Penangkapan audio PLA Mixer",
                 NotificationManager.IMPORTANCE_LOW))
         }
-        val notif: Notification = Notification.Builder(this, "tangkap")
-            .setContentTitle("PLA Mixer menangkap audio aplikasi lain")
-            .setContentText("Audio masuk channel From Application dan melewati fader.")
+        val pembangun = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, "tangkap")
+        } else {
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        }
+        val notif = pembangun
+            .setContentTitle("PLA Mixer menangkap audio aplikasi")
+            .setContentText("Bunyi aplikasi masuk channel-nya dan melewati fader channel itu.")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -148,13 +225,22 @@ class LayananTangkap : Service() {
         }
     }
 
-    private fun jalankanTangkap(proj: MediaProjection) {
+    private fun jalankanAliran(proj: MediaProjection, paket: String) {
+        val k = TangkapAudio.keadaanUntuk(paket)
         val sr = 44100
-        val config = AudioPlaybackCaptureConfiguration.Builder(proj)
+        val pembangunConfig = AudioPlaybackCaptureConfiguration.Builder(proj)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-            .build()
+        if (paket.isNotBlank()) {
+            try {
+                val uid = packageManager.getApplicationInfo(paket, 0).uid
+                pembangunConfig.addMatchingUid(uid)
+            } catch (e: Exception) {
+                k.status = "Aplikasi channel ini tidak ditemukan di HP."
+                k.berjalan = false; aliranJalan[paket] = false; return
+            }
+        }
         val format = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(sr)
@@ -166,11 +252,11 @@ class LayananTangkap : Service() {
             AudioRecord.Builder()
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(max(minBuf, sr))
-                .setAudioPlaybackCaptureConfig(config)
+                .setAudioPlaybackCaptureConfig(pembangunConfig.build())
                 .build()
         } catch (e: Exception) {
-            TangkapAudio.status = "Penangkapan ditolak sistem: ${e.message}"
-            TangkapAudio.berjalan = false; stopSelf(); return
+            k.status = "Penangkapan channel ini ditolak sistem: ${e.message}"
+            k.berjalan = false; aliranJalan[paket] = false; return
         }
         val track = try {
             AudioTrack.Builder()
@@ -185,8 +271,8 @@ class LayananTangkap : Service() {
                 .build()
         } catch (e: Exception) {
             record.release()
-            TangkapAudio.status = "Keluaran audio gagal: ${e.message}"
-            TangkapAudio.berjalan = false; stopSelf(); return
+            k.status = "Keluaran audio channel ini gagal: ${e.message}"
+            k.berjalan = false; aliranJalan[paket] = false; return
         }
         try {
             record.startRecording(); track.play()
@@ -196,13 +282,13 @@ class LayananTangkap : Service() {
             var envHigh = 0.0
             val aLow = MixerMath.koefLowPass(150.0, sr)
             val aHigh = MixerMath.koefLowPass(6000.0, sr)
-            while (jalan && TangkapAudio.berjalan) {
+            while (aliranJalan[paket] == true && k.berjalan) {
                 val n = record.read(masuk, 0, masuk.size)
                 if (n <= 0) continue
                 val rms = MixerMath.rmsDb(masuk, n)
-                TangkapAudio.levelDb = rms
-                if (rms > -70.0) TangkapAudio.sinyalTerakhirMs = System.currentTimeMillis()
-                val p = TangkapAudio.penyedia?.invoke()
+                k.levelDb = rms
+                if (rms > -70.0) k.sinyalTerakhirMs = System.currentTimeMillis()
+                val p = TangkapAudio.penyedia?.invoke(paket)
                     ?: TangkapAudio.Param(0.0, 0.0, 0.0, 0.0, 0.0, false)
                 val gLow = MixerMath.dbKeLinear(p.eqLow)
                 val gMid = MixerMath.dbKeLinear(p.eqMid)
@@ -213,7 +299,7 @@ class LayananTangkap : Service() {
                     val xR = masuk[i + 1] / 32768.0
                     lpLowL += aLow * (xL - lpLowL); lpHighL += aHigh * (xL - lpHighL)
                     lpLowR += aLow * (xR - lpLowR); lpHighR += aHigh * (xR - lpHighR)
-                    val highL = xL - lpHighL; val highR = xR - lpHighR
+                    val highL = xL - lpLowL; val highR = xR - lpLowR
                     envHigh = max(max(abs(highL), abs(highR)), envHigh * 0.999)
                     var gHigh = gHighAwal
                     if (p.deEzzer && envHigh > 0.12) gHigh *= 0.4
@@ -228,21 +314,21 @@ class LayananTangkap : Service() {
                 track.write(keluar, 0, n)
             }
         } catch (e: Exception) {
-            TangkapAudio.status = "Penangkapan berhenti karena galat: ${e.message}"
+            k.status = "Penangkapan channel ini berhenti karena galat: ${e.message}"
         } finally {
-            TangkapAudio.berjalan = false
-            TangkapAudio.levelDb = -120.0
+            k.berjalan = false
+            k.levelDb = -120.0
+            aliranJalan[paket] = false
             try { record.stop() } catch (e: Exception) { }
             try { track.stop() } catch (e: Exception) { }
             record.release(); track.release()
-            try { projection?.stop() } catch (e: Exception) { }
-            stopSelf()
         }
     }
 
     override fun onDestroy() {
-        jalan = false
-        TangkapAudio.berjalan = false
+        aliranJalan.keys.forEach { aliranJalan[it] = false }
+        TangkapAudio.izinAktif = false
+        TangkapAudio.keadaan.values.forEach { it.berjalan = false }
         super.onDestroy()
     }
 }

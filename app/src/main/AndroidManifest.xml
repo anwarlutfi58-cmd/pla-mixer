@@ -2,11 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Penangkapan audio aplikasi lain lewat izin resmi (MediaProjection) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Untuk daftar "From Application...": hanya aplikasi yang bisa dibuka
@@ -43,10 +43,21 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
-        <activity
-            android:name=".FloatActivity"
+        <service
+            android:name=".LayananGlobal"
             android:exported="false"
-            android:label="Panel YouTube Melayang"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
+            android:foregroundServiceType="mediaPlayback" />
+
+        <!-- Syarat Android untuk kontrol sesi media aplikasi lain.
+             Layanan ini tidak membaca isi notifikasi apa pun. -->
+        <service
+            android:name=".LayananNotifikasi"
+            android:exported="false"
+            android:label="Kontrol sesi media PLA Mixer"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
