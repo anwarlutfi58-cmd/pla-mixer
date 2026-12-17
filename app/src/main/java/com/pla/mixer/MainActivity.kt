@@ -878,8 +878,8 @@ class MainActivity : Activity() {
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth mic/telepon"
             AudioDeviceInfo.TYPE_USB_DEVICE -> "Perangkat USB"
             AudioDeviceInfo.TYPE_USB_HEADSET -> "Headset USB"
-            AudioDeviceInfo.TYPE_LINE_IN -> "Line in"
-            AudioDeviceInfo.TYPE_LINE_OUT -> "Line out"
+            AudioDeviceInfo.TYPE_LINE_ANALOG -> "Line analog"
+            AudioDeviceInfo.TYPE_LINE_DIGITAL -> "Line digital"
             else -> "Perangkat audio tipe ${d.type}"
         }
         val arah = when {
