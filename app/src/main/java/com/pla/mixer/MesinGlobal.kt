@@ -203,8 +203,8 @@ object MesinGlobal {
                 false, 1,
                 true
             )
-            builder.setPreEqChannelTo(0, eqKanal(false))
-            builder.setPreEqChannelTo(1, eqKanal(true))
+            builder.setPreEqByChannelIndex(0, eqKanal(false))
+            builder.setPreEqByChannelIndex(1, eqKanal(true))
             builder.setLimiterAllChannelsTo(
                 DynamicsProcessing.Limiter(true, true, 0, 1f, 250f, 10f, -1f, 0f)
             )
